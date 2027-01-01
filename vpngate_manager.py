@@ -5869,8 +5869,10 @@ INDEX_HTML = r"""<!doctype html>
     html.guide-locked, html.guide-locked * { scroll-behavior: auto !important; }
     .guide-backdrop { position: fixed; inset: 0; z-index: 999; background: transparent; touch-action: none; }
     .guide-hl { position: fixed; z-index: 1000; border: 2px solid #2bd98a; border-radius: 16px;
-      box-sizing: border-box; box-shadow: 0 0 0 9999px rgba(2, 6, 14, 0.78); pointer-events: none; }
+      box-sizing: border-box; box-shadow: 0 0 0 9999px rgba(2, 6, 14, 0.78); pointer-events: none;
+      transition: none !important; }
     .guide-tip { position: fixed; z-index: 1001; left: 16px; right: 16px; max-width: 420px; margin: 0 auto;
+      box-sizing: border-box; overflow-y: auto; overscroll-behavior: contain; transition: none !important;
       background: #141d33; border: 1px solid #2c3a63; border-radius: 16px; padding: 18px;
       box-shadow: 0 18px 40px rgba(0,0,0,.45); }
     .guide-tip .guide-step { font-size: 12.5px; color: var(--text-secondary); margin-bottom: 6px; }
@@ -9445,9 +9447,12 @@ const GUIDE_STEPS = [
 let guideIndex = -1;
 let guideVersion = 0;
 let guideLocked = false;
+let guideRAF = null;
 let guideAutoTimer = null;
 
 function preventGuideScroll(e) {
+  const tip = e.target.closest && e.target.closest(".guide-tip");
+  if (tip && tip.scrollHeight > tip.clientHeight) return;
   if (e.cancelable) e.preventDefault();
 }
 
@@ -9480,6 +9485,16 @@ function guideRect(els) {
   return r;
 }
 
+function setGuidePx(el, key, value) {
+  const px = Math.round(value * 100) / 100 + "px";
+  if (el.style[key] !== px) el.style[key] = px;
+}
+
+function stopGuideLoop() {
+  if (guideRAF !== null) cancelAnimationFrame(guideRAF);
+  guideRAF = null;
+}
+
 function clearGuideUI() {
   document.querySelectorAll(".guide-backdrop, .guide-hl, .guide-tip").forEach(el => el.remove());
 }
@@ -9487,6 +9502,7 @@ function clearGuideUI() {
 function endGuide(markDone) {
   guideVersion++;
   guideIndex = -1;
+  stopGuideLoop();
   clearTimeout(guideAutoTimer);
   guideAutoTimer = null;
   try {
@@ -9497,36 +9513,77 @@ function endGuide(markDone) {
   if (markDone) { try { localStorage.setItem(GUIDE_KEY, "1"); } catch (e) {} }
 }
 
-async function showGuideStep() {
+function updateGuidePosition(r, hl, tip) {
+  const vv = window.visualViewport;
+  const vx = vv ? vv.offsetLeft : 0;
+  const vy = vv ? vv.offsetTop : 0;
+  const vw = vv ? vv.width : window.innerWidth;
+  const vh = vv ? vv.height : window.innerHeight;
+  const pad = 6, edge = 4, gap = 16;
+  const clamp = (v, min, max) => Math.max(min, Math.min(v, max));
+
+  const left = clamp(r.left - pad, vx + edge, vx + vw - edge);
+  const top = clamp(r.top - pad, vy + edge, vy + vh - edge);
+  const right = clamp(r.right + pad, vx + edge, vx + vw - edge);
+  const bottom = clamp(r.bottom + pad, vy + edge, vy + vh - edge);
+
+  setGuidePx(hl, "left", left);
+  setGuidePx(hl, "top", top);
+  setGuidePx(hl, "width", Math.max(0, right - left));
+  setGuidePx(hl, "height", Math.max(0, bottom - top));
+
+  const visibility = right - left >= 4 && bottom - top >= 4 ? "visible" : "hidden";
+  if (hl.style.visibility !== visibility) hl.style.visibility = visibility;
+
+  const tipW = Math.min(420, Math.max(0, vw - gap * 2));
+  setGuidePx(tip, "width", tipW);
+  setGuidePx(tip, "left", vx + (vw - tipW) / 2);
+  setGuidePx(tip, "maxHeight", Math.max(0, vh - gap * 2));
+
+  const tipH = tip.getBoundingClientRect().height;
+  const minTop = vy + gap;
+  const maxTop = Math.max(minTop, vy + vh - tipH - gap);
+  const below = r.bottom + gap;
+  const above = r.top - tipH - gap;
+
+  let tipTop;
+  if (below <= maxTop) {
+    tipTop = below;
+  } else if (above >= minTop) {
+    tipTop = above;
+  } else {
+    const spaceBelow = vy + vh - r.bottom;
+    const spaceAbove = r.top - vy;
+    tipTop = spaceBelow >= spaceAbove ? maxTop : minTop;
+  }
+  setGuidePx(tip, "top", clamp(tipTop, minTop, maxTop));
+}
+
+function showGuideStep() {
   if (guideIndex < 0) return;
   const version = ++guideVersion;
+  stopGuideLoop();
+
   try {
     clearGuideUI();
     const step = GUIDE_STEPS[guideIndex];
-    const els = Array.from(step.els()).filter(el => el && el.isConnected && el.offsetWidth > 0);
+    const els = Array.from(step.els()).filter(el =>
+      el && el.isConnected && el.offsetWidth > 0 && el.offsetHeight > 0
+    );
     if (!els.length) { endGuide(false); return; }
+
+    els[0].scrollIntoView({ block: "center", inline: "nearest", behavior: "auto" });
 
     const bd = document.createElement("div"); bd.className = "guide-backdrop";
     document.body.appendChild(bd);
 
-    els[0].scrollIntoView({ block: "center", behavior: "auto" });
-
-    await new Promise(resolve => requestAnimationFrame(resolve));
-    await new Promise(resolve => requestAnimationFrame(resolve));
-    if (guideIndex < 0 || version !== guideVersion) return;
-
-    const r = guideRect(Array.from(step.els()));
-    if (!r) { endGuide(false); return; }
-
-    const pad = 6;
     const hl = document.createElement("div"); hl.className = "guide-hl";
-    hl.style.left = (r.left - pad) + "px";
-    hl.style.top = (r.top - pad) + "px";
-    hl.style.width = (r.right - r.left + pad * 2) + "px";
-    hl.style.height = (r.bottom - r.top + pad * 2) + "px";
     document.body.appendChild(hl);
 
     const tip = document.createElement("div"); tip.className = "guide-tip";
+    tip.style.right = "auto";
+    tip.style.margin = "0";
+
     const dots = GUIDE_STEPS.map((_, i) => `<i class="${i === guideIndex ? "on" : ""}"></i>`).join("");
     const last = guideIndex === GUIDE_STEPS.length - 1;
     tip.innerHTML = `<div class="guide-step">新手引导 · ${guideIndex + 1} / ${GUIDE_STEPS.length}</div>
@@ -9536,14 +9593,35 @@ async function showGuideStep() {
       <button class="guide-next">${last ? "完成" : "下一步"}</button></div>`;
     document.body.appendChild(tip);
 
-    const below = r.bottom + 16, tipH = tip.offsetHeight;
-    tip.style.top = (below + tipH < window.innerHeight ? below : Math.max(16, r.top - tipH - 16)) + "px";
-
-    tip.querySelector(".guide-skip").onclick = () => endGuide(true);
+    tip.querySelector(".guide-skip").onclick = () => {
+      if (version === guideVersion) endGuide(true);
+    };
     tip.querySelector(".guide-next").onclick = () => {
+      if (version !== guideVersion) return;
       if (last) endGuide(true);
       else { guideIndex++; showGuideStep(); }
     };
+
+    function followGuide() {
+      if (guideIndex < 0 || version !== guideVersion) return;
+      guideRAF = null;
+      try {
+        // 每帧重新查询目标，兼容 SSE 替换 DOM 和布局变化
+        const r = guideRect(Array.from(step.els()));
+        if (!r) { endGuide(false); return; }
+
+        updateGuidePosition(r, hl, tip);
+
+        if (guideIndex >= 0 && version === guideVersion) {
+          guideRAF = requestAnimationFrame(followGuide);
+        }
+      } catch (e) {
+        if (version === guideVersion) endGuide(false);
+        console.error("新手引导异常：", e);
+      }
+    }
+
+    followGuide();
   } catch (e) {
     if (version === guideVersion) endGuide(false);
     console.error("新手引导异常：", e);
@@ -9564,15 +9642,8 @@ function startGuide(manual) {
   }
 }
 
-function repositionGuide() {
-  if (guideIndex < 0) return;
-  showGuideStep();
-}
-
-window.addEventListener("resize", repositionGuide);
-window.addEventListener("orientationchange", repositionGuide);
 window.addEventListener("pagehide", () => {
-  if (guideIndex >= 0) endGuide(false);
+  endGuide(false);
 });
 
 window.addEventListener("load", () => {
