@@ -5863,9 +5863,13 @@ INDEX_HTML = r"""<!doctype html>
     }
 
     /* ===== 新手引导 ===== */
-    .guide-backdrop { position: fixed; inset: 0; z-index: 999; background: transparent; }
+    html.guide-locked, html.guide-locked body {
+      overflow: hidden !important; overscroll-behavior: none;
+    }
+    html.guide-locked, html.guide-locked * { scroll-behavior: auto !important; }
+    .guide-backdrop { position: fixed; inset: 0; z-index: 999; background: transparent; touch-action: none; }
     .guide-hl { position: fixed; z-index: 1000; border: 2px solid #2bd98a; border-radius: 16px;
-      box-shadow: 0 0 0 9999px rgba(2, 6, 14, 0.78); pointer-events: none; transition: all .25s ease; }
+      box-sizing: border-box; box-shadow: 0 0 0 9999px rgba(2, 6, 14, 0.78); pointer-events: none; }
     .guide-tip { position: fixed; z-index: 1001; left: 16px; right: 16px; max-width: 420px; margin: 0 auto;
       background: #141d33; border: 1px solid #2c3a63; border-radius: 16px; padding: 18px;
       box-shadow: 0 18px 40px rgba(0,0,0,.45); }
@@ -9440,38 +9444,88 @@ const GUIDE_STEPS = [
 ];
 let guideIndex = -1;
 let guideVersion = 0;
+let guideLocked = false;
+let guideAutoTimer = null;
+
+function preventGuideScroll(e) {
+  if (e.cancelable) e.preventDefault();
+}
+
+function lockGuideScroll() {
+  if (guideLocked) return;
+  guideLocked = true;
+  document.documentElement.classList.add("guide-locked");
+  document.addEventListener("touchmove", preventGuideScroll, { passive: false, capture: true });
+  document.addEventListener("wheel", preventGuideScroll, { passive: false, capture: true });
+}
+
+function unlockGuideScroll() {
+  if (!guideLocked) return;
+  guideLocked = false;
+  document.documentElement.classList.remove("guide-locked");
+  document.removeEventListener("touchmove", preventGuideScroll, true);
+  document.removeEventListener("wheel", preventGuideScroll, true);
+}
+
 function guideRect(els) {
   let r = null;
-  els.forEach(el => { if (!el) return; const b = el.getBoundingClientRect();
+  els.forEach(el => {
+    if (!el || !el.isConnected) return;
+    const b = el.getBoundingClientRect();
+    if (b.width <= 0 || b.height <= 0) return;
     r = r ? { left: Math.min(r.left, b.left), top: Math.min(r.top, b.top),
               right: Math.max(r.right, b.right), bottom: Math.max(r.bottom, b.bottom) }
-          : { left: b.left, top: b.top, right: b.right, bottom: b.bottom }; });
+          : { left: b.left, top: b.top, right: b.right, bottom: b.bottom };
+  });
   return r;
 }
+
+function clearGuideUI() {
+  document.querySelectorAll(".guide-backdrop, .guide-hl, .guide-tip").forEach(el => el.remove());
+}
+
 function endGuide(markDone) {
   guideVersion++;
   guideIndex = -1;
-  document.querySelectorAll(".guide-backdrop, .guide-hl, .guide-tip").forEach(el => el.remove());
+  clearTimeout(guideAutoTimer);
+  guideAutoTimer = null;
+  try {
+    clearGuideUI();
+  } finally {
+    unlockGuideScroll();
+  }
   if (markDone) { try { localStorage.setItem(GUIDE_KEY, "1"); } catch (e) {} }
 }
-function showGuideStep() {
-  document.querySelectorAll(".guide-backdrop, .guide-hl, .guide-tip").forEach(el => el.remove());
+
+async function showGuideStep() {
+  if (guideIndex < 0) return;
   const version = ++guideVersion;
-  const step = GUIDE_STEPS[guideIndex];
-  const els = Array.from(step.els()).filter(el => el && el.getBoundingClientRect().width > 0);
-  if (!els.length) { endGuide(false); return; }
-  els[0].scrollIntoView({ block: "center", behavior: "smooth" });
-  setTimeout(() => {
-    if (guideIndex < 0 || version !== guideVersion) return;
-    const r = guideRect(els); if (!r) { endGuide(false); return; }
+  try {
+    clearGuideUI();
+    const step = GUIDE_STEPS[guideIndex];
+    const els = Array.from(step.els()).filter(el => el && el.isConnected && el.offsetWidth > 0);
+    if (!els.length) { endGuide(false); return; }
+
     const bd = document.createElement("div"); bd.className = "guide-backdrop";
     document.body.appendChild(bd);
+
+    els[0].scrollIntoView({ block: "center", behavior: "auto" });
+
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    if (guideIndex < 0 || version !== guideVersion) return;
+
+    const r = guideRect(Array.from(step.els()));
+    if (!r) { endGuide(false); return; }
+
     const pad = 6;
     const hl = document.createElement("div"); hl.className = "guide-hl";
-    hl.style.left = (r.left - pad) + "px"; hl.style.top = (r.top - pad) + "px";
+    hl.style.left = (r.left - pad) + "px";
+    hl.style.top = (r.top - pad) + "px";
     hl.style.width = (r.right - r.left + pad * 2) + "px";
     hl.style.height = (r.bottom - r.top + pad * 2) + "px";
     document.body.appendChild(hl);
+
     const tip = document.createElement("div"); tip.className = "guide-tip";
     const dots = GUIDE_STEPS.map((_, i) => `<i class="${i === guideIndex ? "on" : ""}"></i>`).join("");
     const last = guideIndex === GUIDE_STEPS.length - 1;
@@ -9481,21 +9535,52 @@ function showGuideStep() {
       <div class="guide-btns"><button class="guide-skip">跳过</button>
       <button class="guide-next">${last ? "完成" : "下一步"}</button></div>`;
     document.body.appendChild(tip);
+
     const below = r.bottom + 16, tipH = tip.offsetHeight;
     tip.style.top = (below + tipH < window.innerHeight ? below : Math.max(16, r.top - tipH - 16)) + "px";
+
     tip.querySelector(".guide-skip").onclick = () => endGuide(true);
     tip.querySelector(".guide-next").onclick = () => {
-      if (last) endGuide(true); else { guideIndex++; showGuideStep(); } };
-  }, 350);
+      if (last) endGuide(true);
+      else { guideIndex++; showGuideStep(); }
+    };
+  } catch (e) {
+    if (version === guideVersion) endGuide(false);
+    console.error("新手引导异常：", e);
+  }
 }
+
 function startGuide(manual) {
-  const dd = $("admin_dropdown"); if (dd) dd.style.display = "none";
-  guideIndex = 0; showGuideStep();
+  clearTimeout(guideAutoTimer);
+  guideAutoTimer = null;
+  try {
+    const dd = $("admin_dropdown"); if (dd) dd.style.display = "none";
+    lockGuideScroll();
+    guideIndex = 0;
+    showGuideStep();
+  } catch (e) {
+    endGuide(false);
+    console.error("启动新手引导异常：", e);
+  }
 }
+
+function repositionGuide() {
+  if (guideIndex < 0) return;
+  showGuideStep();
+}
+
+window.addEventListener("resize", repositionGuide);
+window.addEventListener("orientationchange", repositionGuide);
+window.addEventListener("pagehide", () => {
+  if (guideIndex >= 0) endGuide(false);
+});
+
 window.addEventListener("load", () => {
   let done = false;
   try { done = !!localStorage.getItem(GUIDE_KEY); } catch (e) {}
-  if (!done && window.innerWidth <= 768) setTimeout(() => startGuide(false), 800);
+  if (!done && window.innerWidth <= 768 && guideIndex < 0) {
+    guideAutoTimer = setTimeout(() => startGuide(false), 800);
+  }
 });
 </script>
 </body></html>"""
