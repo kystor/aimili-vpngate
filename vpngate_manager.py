@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import csv
 import json
 import os
@@ -21,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 import concurrent.futures
-from collections import deque
+from collections import OrderedDict, deque
 import sys
 import uuid
 from datetime import datetime, timezone, timedelta
@@ -145,6 +146,17 @@ RECONNECT_BACKOFF_STEPS = (60, 120, 300)  # 重试间隔封顶 5 分钟
 LOG_MAX_BYTES = int(os.environ.get("LOG_MAX_BYTES", str(5 * 1024 * 1024)))
 LOG_BACKUP_COUNT = int(os.environ.get("LOG_BACKUP_COUNT", "3"))
 LOG_QUERY_LIMIT = int(os.environ.get("LOG_QUERY_LIMIT", "300"))
+LOG_TAIL_BLOCK_SIZE = 32 * 1024
+LOG_TAIL_MAX_LINE_BYTES = 64 * 1024
+LOG_FILE_CACHE_MAX = 2
+
+# 独立日志缓存锁，不使用连接管理的全局 lock。
+_log_cache_lock = threading.Lock()
+
+# path -> (mtime_ns, size, inode, 已解析条数上限, 是否读到文件头, 解析结果)
+# 解析结果按新到旧保存，每项为 (datetime, entry)。
+_log_file_cache = OrderedDict()
+_log_write_lock = threading.Lock()
 JSON_LOG_TOTAL_MAX_BYTES = int(os.environ.get("JSON_LOG_TOTAL_MAX_BYTES", str(30 * 1024 * 1024)))
 ROUTE_TABLE = os.environ.get("AIMILI_ROUTE_TABLE", "100")
 active_openvpn_interface = "tun0"
@@ -402,24 +414,124 @@ def cleanup_old_logs(logs_dir: Path) -> None:
     except Exception as e:
         print(f"[清理错误] 清理旧日志失败: {e}", flush=True)
 
-def log_to_json(level: str, module: str, message: str) -> None:
+def log_to_json(
+    level: str,
+    module: str,
+    message: str,
+    *,
+    operation: Optional[dict[str, Any]] = None,
+) -> None:
     try:
         logs_dir = DATA_DIR / "logs"
         logs_dir.mkdir(exist_ok=True, parents=True)
-        date_str = time.strftime("%Y-%m-%d", time.localtime())
-        log_file = logs_dir / f"{date_str}.json"
-        entry = {
-            "timestamp": shanghai_now_str(),
-            "level": level,
-            "module": module,
-            "message": str(message)[:2048]
-        }
-        with lock:
+
+        with _log_write_lock:
+            timestamp = shanghai_now_str()
+            log_time = parse_log_timestamp(timestamp)
+            if log_time is None:
+                log_time = datetime.now(SHANGHAI_TZ)
+
+            date_str = log_time.strftime("%Y-%m-%d")
+            log_file = logs_dir / f"{date_str}.json"
+
+            entry = {
+                "timestamp": timestamp,
+                "level": level,
+                "module": module,
+                "message": str(message)[:2048],
+            }
+
+            if operation is not None:
+                entry["operation"] = operation
+
+            line = json.dumps(
+                entry,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ) + "\n"
+
             with open(log_file, "a", encoding="utf-8") as f:
-                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                f.write(line)
+
         cleanup_old_logs(logs_dir)
-    except Exception as e:
-        print(f"[Log Error] Failed to write JSON log: {e}", flush=True)
+
+    except Exception as exc:
+        print(f"[Log Error] Failed to write JSON log: {exc}", flush=True)
+OPERATION_SOURCE_NAMES = {
+    "manual": "手动切换",
+    "auto": "自动切换",
+    "watchdog": "看门狗",
+    "health": "健康检查",
+    "fixed": "固定节点",
+    "unknown": "未知来源",
+}
+
+OPERATION_RESULT_NAMES = {
+    "success": "成功",
+    "failed": "失败",
+    "busy": "任务繁忙",
+}
+
+
+def log_node_operation(
+    *,
+    source: str,
+    old_node_id: Optional[str],
+    new_node_id: str,
+    result: str,
+    reason: str = "",
+    duration_seconds: float = 0.0,
+) -> None:
+    """操作记录失败不得影响连接任务及原有返回值。"""
+    try:
+        if source not in OPERATION_SOURCE_NAMES:
+            source = "unknown"
+
+        if result not in OPERATION_RESULT_NAMES:
+            result = "failed"
+
+        old_id = str(old_node_id)[:256] if old_node_id is not None else None
+        new_id = str(new_node_id)[:256]
+        reason = str(reason or "")[:1024]
+        elapsed = round(max(0.0, float(duration_seconds)), 3)
+
+        operation = {
+            "action": "switch_node",
+            "source": source,
+            "old_node_id": old_id,
+            "new_node_id": new_id,
+            "result": result,
+            "reason": reason,
+            "duration_seconds": elapsed,
+        }
+
+        source_text = OPERATION_SOURCE_NAMES[source]
+        result_text = OPERATION_RESULT_NAMES[result]
+
+        message = (
+            f"[{source_text}] 节点切换{result_text} | "
+            f"{old_id or '未连接'} → {new_id} | "
+            f"耗时 {elapsed:.3f} 秒"
+        )
+
+        if reason:
+            message += f" | 原因：{reason}"
+
+        level = {
+            "success": "INFO",
+            "failed": "ERROR",
+            "busy": "WARNING",
+        }[result]
+
+        log_to_json(
+            level,
+            "Operation",
+            message,
+            operation=operation,
+        )
+
+    except Exception as exc:
+        print(f"[操作记录错误] {exc}", flush=True)
 
 def parse_log_timestamp(timestamp: str) -> datetime | None:
     try:
@@ -427,46 +539,212 @@ def parse_log_timestamp(timestamp: str) -> datetime | None:
     except Exception:
         return None
 
-def read_recent_logs(logs_dir: Path, hours: int = 24) -> list[dict[str, Any]]:
-    now = datetime.now(SHANGHAI_TZ)
-    cutoff = now - timedelta(hours=hours)
-    start_date = cutoff.date()
-    entries: deque[dict[str, Any]] = deque(maxlen=max(1, LOG_QUERY_LIMIT))
+def _iter_log_lines_reverse(
+    log_file: Path,
+    file_size: int,
+    block_size: int = LOG_TAIL_BLOCK_SIZE,
+) -> Iterator[bytes]:
+    """从文件末尾反向分块读取完整 JSON Lines，跳过未写完的尾行。"""
+    if file_size <= 0:
+        return
 
-    try:
-        log_files = sorted(logs_dir.glob("*.json"))
-    except Exception as e:
-        print(f"[日志读取错误] 无法列出日志文件: {e}", flush=True)
+    with open(log_file, "rb") as f:
+        position = file_size
+        carry = b""
+        first_block = True
+        skip_fragment = False
+
+        while position > 0:
+            read_size = min(block_size, position)
+            position -= read_size
+            f.seek(position)
+            block = f.read(read_size)
+
+            # 文件读取期间被截断或轮转，不拼接错误数据。
+            if len(block) != read_size:
+                return
+
+            parts = block.split(b"\n")
+
+            if first_block:
+                # JSON Lines 写入以换行符结束。
+                # 文件最后没有换行时，视为尚未完成的写入。
+                skip_fragment = not block.endswith(b"\n")
+                first_block = False
+
+            if len(parts) == 1:
+                if not skip_fragment:
+                    if len(block) + len(carry) > LOG_TAIL_MAX_LINE_BYTES:
+                        carry = b""
+                        skip_fragment = True
+                    else:
+                        carry = block + carry
+                continue
+
+            # 当前块最右侧片段与上一块遗留片段组成完整行。
+            if not skip_fragment:
+                line = parts[-1] + carry
+                if 0 < len(line) <= LOG_TAIL_MAX_LINE_BYTES:
+                    yield line
+
+            skip_fragment = False
+
+            # 块中间的完整行，逆序返回。
+            for line in reversed(parts[1:-1]):
+                if 0 < len(line) <= LOG_TAIL_MAX_LINE_BYTES:
+                    yield line
+
+            # 当前块最左侧片段留给下一轮拼接。
+            carry = parts[0]
+            if len(carry) > LOG_TAIL_MAX_LINE_BYTES:
+                carry = b""
+                skip_fragment = True
+
+        # 文件第一行。
+        if carry and not skip_fragment:
+            yield carry
+
+
+def _read_log_file_tail(
+    log_file: Path,
+    limit: int,
+    cutoff: datetime,
+) -> list[tuple[datetime, dict[str, Any]]]:
+    """带文件指纹、查询边界和容量限制的尾读缓存。"""
+    if limit <= 0:
         return []
 
-    for log_file in log_files:
+    try:
+        stat = log_file.stat()
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        print(f"[日志读取错误] {log_file.name}: {exc}", flush=True)
+        return []
+
+    key = str(log_file)
+    signature = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+
+    with _log_cache_lock:
+        cached = _log_file_cache.get(key)
+        if cached is not None and cached["signature"] == signature:
+            rows = cached["rows"]
+            covered = (
+                cached["exhausted"]
+                or len(rows) >= limit
+                or (
+                    cached["boundary"] is not None
+                    and cutoff >= cached["boundary"]
+                )
+            )
+
+            if covered:
+                _log_file_cache.move_to_end(key)
+                return [
+                    (ts, entry) for ts, entry in rows
+                    if ts >= cutoff
+                ][:limit]
+
+    rows = []
+    exhausted = True
+    boundary = None
+
+    try:
+        lines = _iter_log_lines_reverse(log_file, stat.st_size)
         try:
-            file_date = datetime.strptime(log_file.stem, "%Y-%m-%d").date()
-        except Exception:
-            continue
-        if file_date < start_date:
-            continue
+            for line in lines:
+                try:
+                    entry = json.loads(line)
+                    if not isinstance(entry, dict):
+                        continue
+
+                    ts = parse_log_timestamp(str(entry.get("timestamp", "")))
+                    if not ts:
+                        continue
+
+                    if ts.tzinfo is None:
+                        ts = ts.replace(tzinfo=SHANGHAI_TZ)
+
+                    if ts < cutoff:
+                        boundary = cutoff
+                        exhausted = False
+                        break
+
+                    rows.append((ts, entry))
+
+                    if len(rows) >= limit:
+                        exhausted = False
+                        break
+
+                except (ValueError, TypeError, UnicodeError, OverflowError):
+                    continue
+        finally:
+            lines.close()
+
+    except OSError as exc:
+        print(f"[日志读取错误] {log_file.name}: {exc}", flush=True)
+        return []
+
+    try:
+        current = log_file.stat()
+        unchanged = signature == (
+            current.st_mtime_ns,
+            current.st_size,
+            current.st_ino,
+        )
+    except OSError:
+        unchanged = False
+
+    if unchanged:
+        with _log_cache_lock:
+            _log_file_cache[key] = {
+                "signature": signature,
+                "rows": tuple(rows),
+                "exhausted": exhausted,
+                "boundary": boundary,
+            }
+            _log_file_cache.move_to_end(key)
+
+            while len(_log_file_cache) > LOG_FILE_CACHE_MAX:
+                _log_file_cache.popitem(last=False)
+
+    return rows
+
+def read_recent_logs(
+    logs_dir: Path,
+    hours: int = 24,
+) -> list[dict[str, Any]]:
+    now = datetime.now(SHANGHAI_TZ)
+    cutoff = now - timedelta(hours=hours)
+    limit = max(1, LOG_QUERY_LIMIT)
+
+    entries = []
+    current_date = now.date()
+    start_date = cutoff.date()
+
+    # 默认 24 小时只需要检查今天和昨天。
+    # 今天已取满时，不再读取昨天的文件。
+    while current_date >= start_date and len(entries) < limit:
+        log_file = logs_dir / f"{current_date.isoformat()}.json"
+        remaining = limit - len(entries)
 
         try:
-            with lock:
-                with open(log_file, "r", encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            entry = json.loads(line)
-                            log_time = parse_log_timestamp(str(entry.get("timestamp", "")))
-                            if log_time and log_time >= cutoff:
-                                entries.append(entry)
-                        except Exception:
-                            pass
-        except Exception as e:
-            print(f"[日志读取错误] 读取日志文件失败 {log_file.name}: {e}", flush=True)
+            rows = _read_log_file_tail(log_file, remaining, cutoff)
+            entries.extend(rows)
+        except Exception as exc:
+            print(
+                f"[日志读取错误] 读取 {log_file.name} 失败: {exc}",
+                flush=True,
+            )
 
-    result = sorted(entries, key=lambda item: item.get("timestamp", ""))
-    return result
+        current_date -= timedelta(days=1)
 
+    # 先反转，保持同秒日志的原始写入顺序，再稳定排序。
+    entries.reverse()
+    entries.sort(key=lambda item: item[0])
+
+    # 包含 operation 嵌套字典，返回深拷贝，避免调用方污染缓存。
+    return copy.deepcopy([entry for _, entry in entries])
 SSE_MAX_CLIENTS = 8
 SSE_QUEUE_SIZE = 8
 SSE_HEARTBEAT_SECONDS = 25
@@ -1385,7 +1663,7 @@ def recover_connection_if_needed(final_nodes: list[dict[str, Any]], ui_cfg: dict
         target_id = str(ui_cfg.get("fixed_node_id") or active_openvpn_node_id or "").strip()
         if not target_id or not any(node.get("id") == target_id for node in final_nodes):
             return
-        action = lambda: connect_node(target_id)
+        action = lambda: connect_node(target_id, source="fixed")
     else:
         available_nodes = filter_nodes_for_routing(
             [node for node in final_nodes if node.get("probe_status") == "available"],
@@ -2542,7 +2820,7 @@ def start_system_update() -> tuple[bool, str]:
     threading.Thread(target=worker, daemon=True).start()
     return True, "已在后台启动系统更新，更新期间服务可能自动重启"
 
-def auto_switch_node(attempt: int = 0) -> str:
+def auto_switch_node(attempt: int = 0, *, source: str = "auto") -> str:
     global emergency_refresh_requested
     if attempt >= 3:
         print("[自动切换] 连续切换失败 3 次，停止本轮自动切换，等待看门狗安排下一轮", flush=True)
@@ -2581,16 +2859,16 @@ def auto_switch_node(attempt: int = 0) -> str:
     print(f"[自动切换] {msg}", flush=True)
     log_to_json("INFO", "VPN", msg)
     try:
-        result = connect_node(str(next_node["id"]))
+        result = connect_node(str(next_node["id"]), source=source)
         if result.startswith("BUSY"):
             return "busy"
         return "connected"
     except Exception as exc:
         print(f"[自动切换] 节点 {next_node['id']} 连接失败: {exc}", flush=True)
         log_to_json("WARNING", "VPN", f"自动切换失败: {exc}")
-        return auto_switch_node(attempt + 1)
+        return auto_switch_node(attempt + 1, source=source)
 
-def connect_node(node_id: str, *, _reserved: bool = False) -> str:
+def _connect_node_impl(node_id: str, *, _reserved: bool = False, _outcome: dict[str, Any] | None = None) -> str:
     global active_openvpn_process, active_openvpn_node_id, is_connecting, proxy_health_failures
     global connection_in_progress, active_openvpn_interface, reconnect_failures, next_reconnect_at, active_connection_generation
     acquired_heavy_lock = False
@@ -2600,6 +2878,8 @@ def connect_node(node_id: str, *, _reserved: bool = False) -> str:
         with lock:
             if connection_in_progress:
                 return "BUSY: 已有连接任务正在执行"
+            if _outcome is not None:
+                _outcome["old_node_id"] = active_openvpn_node_id
             connection_in_progress = True
             is_connecting = True
 
@@ -2735,6 +3015,8 @@ def connect_node(node_id: str, *, _reserved: bool = False) -> str:
             )
             log_to_json("WARNING", "VPN", f"节点 {node_id} 隧道已建立但出口未确认: {proxy_result.get('error', '')}")
         schedule_followup_tests(FOLLOWUP_TEST_BATCH_SIZE)
+        if _outcome is not None:
+            _outcome["success"] = True
         return f"Connected {node_id}"
     finally:
         if acquired_heavy_lock:
@@ -2744,10 +3026,71 @@ def connect_node(node_id: str, *, _reserved: bool = False) -> str:
             connection_in_progress = False
         notify_state_changed()
 
+def connect_node(
+    node_id: str,
+    *,
+    _reserved: bool = False,
+    source: str = "unknown",
+) -> str:
+    """统一记录节点连接操作，不改变原连接结果和异常传播行为。"""
+    started_at = time.monotonic()
+
+    # 普通调用会在实际抢占任务时再次更新原节点快照。
+    # 已预占任务的手动调用在执行连接前读取当前活动节点。
+    outcome = {
+        "old_node_id": active_openvpn_node_id,
+        "success": False,
+    }
+
+    operation_result = "failed"
+    failure_reason = "连接任务未正常完成"
+
+    try:
+        result = _connect_node_impl(
+            node_id,
+            _reserved=_reserved,
+            _outcome=outcome,
+        )
+
+        if isinstance(result, str) and result.startswith("BUSY:"):
+            operation_result = "busy"
+            failure_reason = result[5:].strip() or "已有连接任务正在执行"
+
+        elif outcome["success"]:
+            operation_result = "success"
+            failure_reason = ""
+
+        else:
+            operation_result = "failed"
+            failure_reason = str(result or "连接失败，未返回具体原因")
+
+        return result
+
+    except Exception as exc:
+        operation_result = "failed"
+        failure_reason = str(exc) or type(exc).__name__
+        raise
+
+    finally:
+        elapsed = time.monotonic() - started_at
+
+        try:
+            log_node_operation(
+                source=source,
+                old_node_id=outcome["old_node_id"],
+                new_node_id=node_id,
+                result=operation_result,
+                reason=failure_reason,
+                duration_seconds=elapsed,
+            )
+        except Exception:
+            # 审计日志不得覆盖连接结果、连接异常或影响任务释放。
+            pass
+
 def _connect_node_worker(node_id: str) -> None:
     """后台执行连接任务，任务锁仍由 connect_node 的 finally 释放。"""
     try:
-        result = connect_node(node_id, _reserved=True)
+        result = connect_node(node_id, _reserved=True, source="manual")
 
         if isinstance(result, str) and result.startswith("BUSY:"):
             set_state(last_check_message=result)
@@ -2764,11 +3107,14 @@ def start_connect_task(node_id: str) -> bool:
     global connection_in_progress, is_connecting
 
     with lock:
-        if connection_in_progress:
-            return False
-
-        connection_in_progress = True
-        is_connecting = True
+        busy = connection_in_progress
+        busy_old_node_id = active_openvpn_node_id
+        if not busy:
+            connection_in_progress = True
+            is_connecting = True
+    if busy:
+        log_node_operation(source="manual", old_node_id=busy_old_node_id, new_node_id=node_id, result="busy", reason="已有连接任务正在执行", duration_seconds=0.0)
+        return False
     notify_state_changed()
 
     try:
@@ -5989,7 +6335,7 @@ INDEX_HTML = r"""<!doctype html>
         
         <div style="display: flex; align-items: center; gap: 10px; margin-left: auto;">
           <label class="form-label" for="log_filter_select" style="margin: 0; font-size: 13px; color: var(--text-secondary);">日志筛选:</label>
-          <select id="log_filter_select" class="input-field" style="width: 140px; height: 32px; font-size: 12px; border-radius: 6px; padding: 0 8px; background: rgba(255, 255, 255, 0.03);" onchange="filterAndRenderLogs()">
+          <select id="log_filter_select" class="input-field" style="width: 140px; height: 32px; font-size: 12px; border-radius: 6px; padding: 0 8px; background: rgba(255, 255, 255, 0.03);" onchange="filterAndRenderLogs(true)">
             <option value="all">全部日志</option>
             <option value="proxy">代理相关 (Proxy)</option>
             <option value="vpn">VPN 连接 (VPN)</option>
@@ -8604,15 +8950,42 @@ function getFilteredLogs() {
 }
 
 function getLogLineColor(logItem) {
+  if (logItem.module === "Operation") {
+    const result = logItem.operation?.result;
+
+    if (result === "success") return "#4ade80";
+    if (result === "failed") return "#fb7185";
+    if (result === "busy") return "#fbbf24";
+
+    if (logItem.level === "ERROR") return "#fb7185";
+    if (logItem.level === "WARNING") return "#fbbf24";
+    return "#c084fc";
+  }
+
   if (logItem.level === "ERROR") return "#f43f5e";
   if (logItem.level === "WARNING") return "#fbbf24";
   if (logItem.module === "Proxy") return "#38bdf8";
   if (logItem.module === "VPN") return "#34d399";
+
   return "#a5b4fc";
 }
-
 function formatLogLine(logItem) {
-  return `[${logItem.timestamp || ""}] [${logItem.level || ""}] [${logItem.module || ""}] ${logItem.message || ""}`;
+  const timestamp = logItem.timestamp || "";
+  const level = logItem.level || "";
+  const module = logItem.module || "";
+  const message = logItem.message || "";
+
+  if (module === "Operation") {
+    const result = logItem.operation?.result;
+    const mark = result === "success" ? "✓"
+      : result === "failed" ? "✗"
+      : result === "busy" ? "⚠"
+      : "◆";
+
+    return `[${timestamp}] [操作记录] ${mark} ${message}`;
+  }
+
+  return `[${timestamp}] [${level}] [${module}] ${message}`;
 }
 
 function pauseLogsRefresh(milliseconds = 10000) {
@@ -8657,66 +9030,254 @@ function getRenderedLogText() {
   return logs.map(formatLogLine).join("\n").trim();
 }
 
-function openLogsModal() {
-  $("admin_dropdown").style.display = "none";
-  $("logs_modal").style.display = "flex";
-  bindLogTerminalEvents();
-  logsInteractionPausedUntil = 0;
-  loadLogs(true);
-  if (logsPollInterval) clearInterval(logsPollInterval);
-  logsPollInterval = setInterval(loadLogs, 2500);
+const LOGS_POLL_MS = 5000;
+
+let logsRequestInFlight = false;
+let logsAbortController = null;
+let logsLastResponseText = null;
+let logsRenderPending = false;
+let logsModalGeneration = 0;
+let logsReloadRequested = false;
+let logsLastRenderedFilter = null;
+let logsLastRenderedRows = null;
+
+function isLogsModalVisible() {
+  const modal = $("logs_modal");
+  return !!modal &&
+    modal.style.display === "flex" &&
+    document.visibilityState === "visible";
 }
 
-function closeLogsModal() {
-  $("logs_modal").style.display = "none";
-  if (logsPollInterval) {
+function stopLogsPolling() {
+  if (logsPollInterval !== null) {
     clearInterval(logsPollInterval);
     logsPollInterval = null;
   }
 }
 
-async function loadLogs(forceRender = false) {
-  try {
-    const res = await fetch("./api/logs");
-    const data = await res.json();
-    if (data.logs) {
-      rawLogsCache = data.logs;
-      if (forceRender || !shouldPauseLogsRefresh()) {
-        filterAndRenderLogs(forceRender);
-      }
-    }
-  } catch (e) {
-    console.error("加载日志失败", e);
+function startLogsPolling() {
+  stopLogsPolling();
+
+  if (!isLogsModalVisible()) return;
+
+  logsPollInterval = setInterval(() => {
+    loadLogs(false);
+  }, LOGS_POLL_MS);
+}
+
+function cancelLogsRequest() {
+  if (logsAbortController) {
+    logsAbortController.abort();
   }
 }
 
+function openLogsModal() {
+  $("admin_dropdown").style.display = "none";
+  $("logs_modal").style.display = "flex";
+
+  bindLogTerminalEvents();
+  logsInteractionPausedUntil = 0;
+  logsModalGeneration++;
+  logsReloadRequested = false;
+
+  // 重新打开时直接显示上次已有的数据，不等待 HTTP 返回。
+  if (logsLastResponseText !== null) {
+    filterAndRenderLogs(true);
+  } else {
+    $("log_terminal_container").innerHTML =
+      `<div style="color: var(--text-secondary); text-align: center; margin-top: 150px;">正在加载日志…</div>`;
+  }
+
+  if (isLogsModalVisible()) {
+    loadLogs(true);
+    startLogsPolling();
+  }
+}
+
+function closeLogsModal() {
+  $("logs_modal").style.display = "none";
+  logsModalGeneration++;
+  logsReloadRequested = false;
+
+  stopLogsPolling();
+  cancelLogsRequest();
+}
+document.addEventListener("visibilitychange", () => {
+  const modal = $("logs_modal");
+  if (!modal || modal.style.display !== "flex") return;
+
+  if (document.visibilityState !== "visible") {
+    logsModalGeneration++;
+    logsReloadRequested = false;
+    stopLogsPolling();
+    cancelLogsRequest();
+    return;
+  }
+
+  // 从后台切回管理页时立即同步一次，再恢复 5 秒轮询。
+  loadLogs(true);
+  startLogsPolling();
+});
+
+async function loadLogs(forceRender = false) {
+  // 弹窗关闭或浏览器标签页隐藏时，不发送请求。
+  if (!isLogsModalVisible()) return;
+
+  // 已有请求执行时，普通轮询直接跳过。
+  // 重新打开弹窗等主动刷新请求，等待旧请求结束后补一次。
+  if (logsRequestInFlight) {
+    if (forceRender) logsReloadRequested = true;
+    return;
+  }
+
+  logsRequestInFlight = true;
+
+  const generation = logsModalGeneration;
+  const controller = new AbortController();
+  logsAbortController = controller;
+
+  // 防止异常网络令请求长期占用轮询状态。
+  const timeoutId = setTimeout(() => controller.abort(), 15000);
+
+  try {
+    const res = await fetch("./api/logs", {
+      method: "GET",
+      cache: "no-store",
+      signal: controller.signal
+    });
+
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+
+    const text = await res.text();
+
+    // 忽略弹窗关闭、重新打开或页面隐藏前发出的过期请求。
+    if (
+      generation !== logsModalGeneration ||
+      !isLogsModalVisible() ||
+      controller.signal.aborted
+    ) {
+      return;
+    }
+
+    const changed = text !== logsLastResponseText;
+
+    if (changed) {
+      const data = JSON.parse(text);
+
+      if (!data || !Array.isArray(data.logs)) {
+        throw new Error("日志接口返回格式错误");
+      }
+
+      rawLogsCache = data.logs;
+      logsLastResponseText = text;
+      logsRenderPending = true;
+    }
+
+    // 数据完全相同，且没有暂停期间积压的更新，不操作 DOM。
+    if (!logsRenderPending) return;
+
+    // 即使是首次请求，也不能打断用户已经开始的选中、复制操作。
+    if (shouldPauseLogsRefresh()) return;
+
+    filterAndRenderLogs(false);
+
+  } catch (e) {
+    if (e.name !== "AbortError") {
+      console.error("加载日志失败", e);
+    }
+
+    if (
+      generation === logsModalGeneration &&
+      isLogsModalVisible() &&
+      logsLastResponseText === null
+    ) {
+      $("log_terminal_container").innerHTML =
+        `<div style="color: var(--text-secondary); text-align: center; margin-top: 150px;">日志加载失败，稍后自动重试。</div>`;
+    }
+
+  } finally {
+    clearTimeout(timeoutId);
+    logsRequestInFlight = false;
+
+    if (logsAbortController === controller) {
+      logsAbortController = null;
+    }
+
+    if (logsReloadRequested && isLogsModalVisible()) {
+      logsReloadRequested = false;
+      loadLogs(true);
+    }
+  }
+}
 function filterAndRenderLogs(forceRender = false) {
   const term = $("log_terminal_container");
   if (!term) return;
 
+  // 下拉菜单手动切换传 true，立即进行纯本地筛选。
   if (!forceRender && shouldPauseLogsRefresh()) {
+    logsRenderPending = true;
     return;
   }
 
-  filteredLogsCache = getFilteredLogs();
-  if (filteredLogsCache.length === 0) {
-    term.innerHTML = `<div style="color: var(--text-secondary); text-align: center; margin-top: 150px;">暂无该类型日志。</div>`;
+  const filterVal = $("log_filter_select").value;
+  const filterChanged = filterVal !== logsLastRenderedFilter;
+  const logs = getFilteredLogs();
+
+  // 只比较当前类型的内容。
+  // 例如查看操作记录时，新增 Proxy 日志不需要刷新操作记录 DOM。
+  const rows = logs.map(l => ({
+    text: formatLogLine(l),
+    color: getLogLineColor(l),
+    operation: l.module === "Operation"
+  }));
+
+  const unchanged = !filterChanged &&
+    logsLastRenderedRows !== null &&
+    rows.length === logsLastRenderedRows.length &&
+    rows.every((row, i) => {
+      const prev = logsLastRenderedRows[i];
+      return row.text === prev.text &&
+        row.color === prev.color &&
+        row.operation === prev.operation;
+    });
+
+  filteredLogsCache = logs;
+  logsRenderPending = false;
+
+  if (unchanged) return;
+
+  const isAtBottom =
+    term.scrollHeight - term.clientHeight <= term.scrollTop + 50;
+  const previousScrollTop = term.scrollTop;
+
+  logsLastRenderedFilter = filterVal;
+  logsLastRenderedRows = rows;
+
+  if (rows.length === 0) {
+    term.innerHTML =
+      `<div style="color: var(--text-secondary); text-align: center; margin-top: 150px;">暂无该类型日志。</div>`;
     return;
   }
 
-  const linesHtml = filteredLogsCache.map(l => {
-    const color = getLogLineColor(l);
-    return `<div style="color: ${color}; margin-bottom: 4px;">${esc(formatLogLine(l))}</div>`;
+  const linesHtml = rows.map(row => {
+    const operationStyle = row.operation
+      ? `font-weight: 600; border-left: 3px solid ${row.color}; padding-left: 8px;`
+      : "";
+
+    return `<div style="color: ${row.color}; margin-bottom: 4px; ${operationStyle}">${esc(row.text)}</div>`;
   }).join("");
 
-  const isAtBottom = term.scrollHeight - term.clientHeight <= term.scrollTop + 50;
   term.innerHTML = linesHtml;
 
-  if (isAtBottom) {
+  // 切换类型默认定位最新记录；普通轮询保留用户滚动位置。
+  if (filterChanged || isAtBottom) {
     term.scrollTop = term.scrollHeight;
+  } else {
+    term.scrollTop = previousScrollTop;
   }
 }
-
 async function copyLogContent() {
   const text = getRenderedLogText();
   if (!text || text.includes("暂无最近24小时") || text.includes("暂无该类型")) {
@@ -8955,7 +9516,7 @@ def connection_watchdog() -> None:
                     nodes = read_json(NODES_FILE, [])
                     if target_id and any(n.get("id") == target_id for n in nodes):
                         try:
-                            result = connect_node(target_id)
+                            result = connect_node(target_id, source="watchdog")
                             if result.startswith("BUSY"):
                                 next_reconnect_at = time.time() + 30
                             elif check_proxy_health().get("ok"):
@@ -9061,7 +9622,7 @@ def background_proxy_checker() -> None:
                     else:
                         print(f"[代理守护线程] 固定 IP 模式下代理不可用，正在尝试重启连接同一节点: {active_openvpn_node_id}", flush=True)
                         try:
-                            connect_node(active_openvpn_node_id)
+                            connect_node(active_openvpn_node_id, source="health")
                         except Exception as e:
                             print(f"[代理守护线程] 重启固定节点失败: {e}", flush=True)
         except Exception as e:
