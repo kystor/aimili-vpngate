@@ -5861,6 +5861,78 @@ INDEX_HTML = r"""<!doctype html>
         overflow-wrap: anywhere;
       }
     }
+
+    /* ===== 新手引导 ===== */
+    .guide-backdrop { position: fixed; inset: 0; z-index: 999; background: transparent; }
+    .guide-hl { position: fixed; z-index: 1000; border: 2px solid #2bd98a; border-radius: 16px;
+      box-shadow: 0 0 0 9999px rgba(2, 6, 14, 0.78); pointer-events: none; transition: all .25s ease; }
+    .guide-tip { position: fixed; z-index: 1001; left: 16px; right: 16px; max-width: 420px; margin: 0 auto;
+      background: #141d33; border: 1px solid #2c3a63; border-radius: 16px; padding: 18px;
+      box-shadow: 0 18px 40px rgba(0,0,0,.45); }
+    .guide-tip .guide-step { font-size: 12.5px; color: var(--text-secondary); margin-bottom: 6px; }
+    .guide-tip h3 { margin: 0 0 8px; font-size: 17px; }
+    .guide-tip p { margin: 0; font-size: 14.5px; line-height: 1.65; color: #c3cbdf; }
+    .guide-dots { display: flex; gap: 6px; margin: 14px 0; }
+    .guide-dots i { width: 22px; height: 4px; border-radius: 2px; background: #2c3a63; }
+    .guide-dots i.on { background: #2bd98a; }
+    .guide-btns { display: flex; gap: 12px; }
+    .guide-btns button { flex: 1; height: 48px; border-radius: 11px; font-size: 15px; font-weight: 600; cursor: pointer; }
+    .guide-skip { background: transparent; border: 1px solid #2c3a63; color: #aeb9d2; }
+    .guide-next { background: linear-gradient(135deg, #2bd98a, #12b76a); border: none; color: #04150c; }
+    .active-card-country { font-size: 14px; font-weight: 600; color: #a5b4fc; }
+    @media (min-width: 769px) {
+      .active-card-country, .active-card-latency { display: none; }
+      .active-card-meta .meta-row + .meta-row { margin-left: 12px; }
+      .active-card-meta .meta-row em::after { content: ": "; }
+    }
+    .active-card-latency { margin-left: auto; font-size: 14px; font-weight: 700; }
+    .active-card-meta .meta-row em { font-style: normal; color: var(--text-secondary); }
+
+    /* ===== 移动端视觉对称（原型 v5） ===== */
+    @media (max-width: 768px) {
+      header { padding: 14px 16px 12px; padding-top: calc(14px + env(safe-area-inset-top)); }
+      main { padding: 16px; padding-bottom: calc(16px + env(safe-area-inset-bottom)); }
+      header .brand { padding-right: 104px; }
+      header .btn-group { gap: 12px; }
+      header .btn-group > .github-wrap { position: absolute; top: calc(12px + env(safe-area-inset-top)); right: 16px;
+        width: auto; grid-column: auto; }
+      header #github_btn { height: 36px; border-radius: 10px; font-size: 13px; padding: 0 12px !important; }
+      header .btn-group > #refresh,
+      header .btn-group > .dropdown:last-child { grid-column: span 3; }
+      header .btn-group > #refresh,
+      header .btn-group > .dropdown:last-child > button { height: 48px; min-height: 48px; border-radius: 12px; font-size: 15px; }
+      header .routing-select-wrapper.has-select { height: 48px; border-radius: 12px; padding: 0 12px; }
+      header .btn-group > .routing-select-wrapper:not(.has-select) { height: 48px; padding: 4px; gap: 4px;
+        justify-content: stretch; border-radius: 12px; }
+      header .protocol-label { display: none; }
+      header .routing-select-wrapper:not(.has-select) label { flex: 1 1 0; height: 38px; min-height: 38px;
+        justify-content: center; border-radius: 9px; font-size: 15px; font-weight: 600;
+        color: var(--text-secondary) !important; }
+      header .routing-select-wrapper:not(.has-select) label:has(input:checked) {
+        background: rgba(16, 185, 129, 0.16); color: #34d399 !important; }
+      .active-card-country-desktop, .active-card-latency-desktop { display: none; }
+      .stats { gap: 12px; }
+      .active-card { padding: 16px; border-radius: 16px; }
+      .active-card-info > .stat-icon-wrapper { display: none; }
+      .active-card-details { flex: 1 1 100%; }
+      .active-card-title { display: flex; align-items: center; width: 100%; }
+      .active-card-value { font-size: 24px !important; letter-spacing: .3px; }
+      .active-card-meta { display: block; border-top: 1px solid var(--border-color);
+        padding-top: 10px; margin-top: 10px !important; font-size: 14px; }
+      .active-card-meta .meta-row { display: grid; grid-template-columns: 64px minmax(0, 1fr);
+        gap: 8px; align-items: center; padding: 4px 0; }
+      .active-card-meta .meta-row strong { min-width: 0; overflow-wrap: anywhere; }
+      .active-card .btn-danger { height: 48px !important; border-radius: 12px !important; font-size: 15px;
+        background: rgba(244, 63, 94, 0.14); border: 1px solid rgba(244, 63, 94, 0.45);
+        color: #fb7185; box-shadow: none; }
+      .toolbar { padding: 14px; gap: 12px; border-radius: 16px; }
+      .toolbar select, .toolbar input { height: 48px; border-radius: 12px; }
+      .toolbar > .protocol-filter-group { height: 48px; padding: 4px; gap: 4px; border-radius: 12px; }
+      .toolbar .protocol-filter-title { display: none; }
+      .toolbar .protocol-toggle { flex: 1 1 0; max-width: none; height: 38px; min-height: 38px;
+        border-radius: 9px; font-size: 15px; }
+      .toolbar > button { height: 48px; border-radius: 12px; font-size: 14px; margin-left: 0 !important; }
+    }
   </style>
 </head>
 <body>
@@ -5886,7 +5958,7 @@ INDEX_HTML = r"""<!doctype html>
       </select>
     </div>
     <div class="routing-select-wrapper">
-      <span style="color: var(--text-secondary); font-weight: 500; white-space: nowrap;">协议:</span>
+      <span class="protocol-label" style="color: var(--text-secondary); font-weight: 500; white-space: nowrap;">协议:</span>
       <label style="display: inline-flex; align-items: center; gap: 4px; cursor: pointer; color: var(--text-primary);">
         <input type="checkbox" id="header_protocol_tcp" value="tcp" style="accent-color: #22c55e;">
         <span>TCP</span>
@@ -5896,7 +5968,7 @@ INDEX_HTML = r"""<!doctype html>
         <span>UDP</span>
       </label>
     </div>
-    <div class="dropdown">
+    <div class="dropdown github-wrap">
       <a id="github_btn" href="https://github.com/kystor/aimili-vpngate" target="_blank" class="btn-primary" style="background: rgba(255, 255, 255, 0.08); border: 1px solid var(--border-color); color: var(--text-primary); text-decoration: none; display: inline-flex; align-items: center; justify-content: center; padding: 0 14px; box-sizing: border-box;">
         <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" viewBox="0 0 16 16" style="vertical-align: middle; margin-right: 4px;"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.012 8.012 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
         GITHUB
@@ -5940,6 +6012,10 @@ INDEX_HTML = r"""<!doctype html>
         <a href="javascript:void(0)" onclick="triggerSystemUpdate()">
           <svg xmlns="http://www.w3.org/2000/svg" style="width:14px; height:14px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 1121.21 8H18.5" /></svg>
           更新系统
+        </a>
+        <a href="javascript:void(0)" onclick="startGuide(true)">
+          <svg xmlns="http://www.w3.org/2000/svg" style="width:14px; height:14px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 6v12m0-12c-1.5-1.2-3.5-2-6-2v12c2.5 0 4.5.8 6 2 1.5-1.2 3.5-2 6-2V4c-2.5 0-4.5.8-6 2z" /></svg>
+          新手引导
         </a>
         <a href="javascript:void(0)" onclick="logoutAdmin()" style="color: var(--danger); border-top: 1px solid rgba(255,255,255,0.05);">
           <svg xmlns="http://www.w3.org/2000/svg" style="width:14px; height:14px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" /></svg>
@@ -7310,17 +7386,19 @@ function render(){
           <div class="active-card-details">
             <div class="active-card-title">
               <span class="badge available"><span class="badge-pulse"></span>已连接</span>
-              <strong>${esc(translateCountry(activeNode.country))} 节点</strong>
+              <strong class="active-card-country-desktop">${esc(translateCountry(activeNode.country))} 节点</strong>
+              <span class="active-card-latency">${latencyText}</span>
             </div>
             <div class="active-card-value mono" style="font-size: 20px; margin-top: 2px;">
               ${esc(activeNode.ip || activeNode.remote_host)}:${activeNode.remote_port || ""}
             </div>
+            <div class="active-card-country">${esc(translateCountry(activeNode.country))} 节点</div>
             <div class="active-card-meta" style="margin-top: 4px;">
-              <span>物理位置: <strong>${esc(displayLocation)}</strong></span>
-              <span style="margin-left: 12px;">延时: <strong>${latencyText}</strong></span>
-              <span style="margin-left: 12px;">运营主体: <strong>${esc(activeNode.owner || activeNode.as_name || "-")}</strong></span>
-              <span style="margin-left: 12px;">IP 类型: <strong>${esc(translateIpType(activeNode.ip_type))}</strong></span>
-              <span style="margin-left: 12px;">协议: <strong><span class="proto-badge ${esc(normalizeProtoLabel(activeNode.proto) || "udp")}">${esc(activeProto)}</span></strong></span>
+              <span class="meta-row"><em>物理位置</em><strong>${esc(displayLocation)}</strong></span>
+              <span class="meta-row active-card-latency-desktop"><em>延时</em><strong>${latencyText}</strong></span>
+              <span class="meta-row"><em>运营主体</em><strong>${esc(activeNode.owner || activeNode.as_name || "-")}</strong></span>
+              <span class="meta-row"><em>IP 类型</em><strong>${esc(translateIpType(activeNode.ip_type))}</strong></span>
+              <span class="meta-row"><em>协议</em><strong><span class="proto-badge ${esc(normalizeProtoLabel(activeNode.proto) || "udp")}">${esc(activeProto)}</span></strong></span>
             </div>
           </div>
         </div>
@@ -9343,6 +9421,82 @@ function exportLogContent() {
   URL.revokeObjectURL(url);
   showToast("日志文件已开始导出。", "success");
 }
+
+/* ===== 新手引导：首次打开自动出，管理员菜单可重看 ===== */
+const GUIDE_KEY = "aimili_guide_done_v1";
+const GUIDE_STEPS = [
+  { els: () => document.querySelectorAll("header .routing-select-wrapper"),
+    title: "先选出站国家和协议",
+    text: "在这里选你要的出站国家、IP 类型，再勾选 TCP / UDP 协议。选好后点「更新节点」，就会按这个条件找节点。" },
+  { els: () => [$("refresh"), $("admin_btn")],
+    title: "更新节点和管理员菜单",
+    text: "「更新节点」按上面的条件拉取、切换节点；账号、网络、日志等设置都在「管理员」菜单里。" },
+  { els: () => [$("active_node_card")],
+    title: "当前节点",
+    text: "这里看当前连接的节点 IP、物理位置和延时。不想用这个节点时，点「断开连接」即可。" },
+  { els: () => [document.querySelector(".toolbar")],
+    title: "筛选和批量测试",
+    text: "按国家、IP 类型、协议过滤下方节点列表，还可以批量测试延时，挑快的节点连接。" },
+];
+let guideIndex = -1;
+let guideVersion = 0;
+function guideRect(els) {
+  let r = null;
+  els.forEach(el => { if (!el) return; const b = el.getBoundingClientRect();
+    r = r ? { left: Math.min(r.left, b.left), top: Math.min(r.top, b.top),
+              right: Math.max(r.right, b.right), bottom: Math.max(r.bottom, b.bottom) }
+          : { left: b.left, top: b.top, right: b.right, bottom: b.bottom }; });
+  return r;
+}
+function endGuide(markDone) {
+  guideVersion++;
+  guideIndex = -1;
+  document.querySelectorAll(".guide-backdrop, .guide-hl, .guide-tip").forEach(el => el.remove());
+  if (markDone) { try { localStorage.setItem(GUIDE_KEY, "1"); } catch (e) {} }
+}
+function showGuideStep() {
+  document.querySelectorAll(".guide-backdrop, .guide-hl, .guide-tip").forEach(el => el.remove());
+  const version = ++guideVersion;
+  const step = GUIDE_STEPS[guideIndex];
+  const els = Array.from(step.els()).filter(el => el && el.getBoundingClientRect().width > 0);
+  if (!els.length) { endGuide(false); return; }
+  els[0].scrollIntoView({ block: "center", behavior: "smooth" });
+  setTimeout(() => {
+    if (guideIndex < 0 || version !== guideVersion) return;
+    const r = guideRect(els); if (!r) { endGuide(false); return; }
+    const bd = document.createElement("div"); bd.className = "guide-backdrop";
+    document.body.appendChild(bd);
+    const pad = 6;
+    const hl = document.createElement("div"); hl.className = "guide-hl";
+    hl.style.left = (r.left - pad) + "px"; hl.style.top = (r.top - pad) + "px";
+    hl.style.width = (r.right - r.left + pad * 2) + "px";
+    hl.style.height = (r.bottom - r.top + pad * 2) + "px";
+    document.body.appendChild(hl);
+    const tip = document.createElement("div"); tip.className = "guide-tip";
+    const dots = GUIDE_STEPS.map((_, i) => `<i class="${i === guideIndex ? "on" : ""}"></i>`).join("");
+    const last = guideIndex === GUIDE_STEPS.length - 1;
+    tip.innerHTML = `<div class="guide-step">新手引导 · ${guideIndex + 1} / ${GUIDE_STEPS.length}</div>
+      <h3>${step.title}</h3><p>${step.text}</p>
+      <div class="guide-dots">${dots}</div>
+      <div class="guide-btns"><button class="guide-skip">跳过</button>
+      <button class="guide-next">${last ? "完成" : "下一步"}</button></div>`;
+    document.body.appendChild(tip);
+    const below = r.bottom + 16, tipH = tip.offsetHeight;
+    tip.style.top = (below + tipH < window.innerHeight ? below : Math.max(16, r.top - tipH - 16)) + "px";
+    tip.querySelector(".guide-skip").onclick = () => endGuide(true);
+    tip.querySelector(".guide-next").onclick = () => {
+      if (last) endGuide(true); else { guideIndex++; showGuideStep(); } };
+  }, 350);
+}
+function startGuide(manual) {
+  const dd = $("admin_dropdown"); if (dd) dd.style.display = "none";
+  guideIndex = 0; showGuideStep();
+}
+window.addEventListener("load", () => {
+  let done = false;
+  try { done = !!localStorage.getItem(GUIDE_KEY); } catch (e) {}
+  if (!done && window.innerWidth <= 768) setTimeout(() => startGuide(false), 800);
+});
 </script>
 </body></html>"""
 
