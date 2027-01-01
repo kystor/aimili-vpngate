@@ -1413,10 +1413,7 @@ def row_to_node(row: dict[str, str], config_text: str) -> dict[str, Any]:
     node_id = safe_name("_".join([country_short or "XX", ip or remote_host, str(remote_port), proto]))
     config_path = CONFIG_DIR / f"{node_id}.ovpn"
     country_long = row.get("CountryLong", "")
-    country_zh = vpn_utils.COUNTRY_TRANSLATIONS.get(
-        country_long,
-        vpn_utils.COUNTRY_TRANSLATIONS.get(country_long.strip(), country_long),
-    )
+    country_zh = vpn_utils.translate_country(country_long, country_short)
     return {
         "id": node_id,
         "country": country_zh,
@@ -3959,40 +3956,6 @@ INDEX_HTML = r"""<!doctype html>
       color: #fb7185;
     }
 
-    @media (max-width: 768px) {
-      header {
-        flex-direction: column;
-        align-items: flex-start;
-        padding: 16px 20px;
-      }
-      .btn-group {
-        width: 100%;
-        margin-top: 12px;
-      }
-      .btn-group button, .btn-group .btn-telegram {
-        flex: 1;
-      }
-      .btn-group .dropdown {
-        flex: 1;
-        display: flex;
-      }
-      .btn-group .dropdown button {
-        width: 100%;
-        flex: 1;
-      }
-      main {
-        padding: 16px 20px;
-      }
-      .active-card {
-        flex-direction: column;
-        align-items: flex-start;
-        gap: 16px;
-      }
-      .active-card button {
-        width: 100%;
-      }
-    }
-    
     /* Admin dropdown styles */
     .dropdown {
       position: relative;
@@ -4246,6 +4209,1083 @@ INDEX_HTML = r"""<!doctype html>
       background-color: #0f172a;
       color: #f8fafc;
     }
+    @media (max-width: 768px) {
+      /* ========================================
+         1. 全局布局与移动端基础适配
+         ======================================== */
+      *, *::before, *::after {
+        box-sizing: border-box;
+      }
+
+      html, body {
+        width: 100%;
+        max-width: 100%;
+        overflow-x: hidden;
+        -webkit-text-size-adjust: 100%;
+      }
+
+      main {
+        width: 100%;
+        min-width: 0;
+        padding: 12px;
+        padding-bottom: calc(16px + env(safe-area-inset-bottom));
+      }
+
+      button, select, input {
+        max-width: 100%;
+      }
+
+      button {
+        min-height: 36px;
+        padding: 0 10px;
+        font-size: 13px;
+        touch-action: manipulation;
+        -webkit-tap-highlight-color: transparent;
+      }
+
+      /* 防止 iOS Safari 聚焦输入框时自动放大页面 */
+      select,
+      input:not([type='checkbox']):not([type='radio']),
+      textarea {
+        font-size: 16px !important;
+      }
+
+      button:hover,
+      .stat:hover {
+        transform: none;
+      }
+
+      button:active:not(:disabled) {
+        opacity: 0.85;
+      }
+
+      /* ========================================
+         2. 顶部标题与控制区
+         ======================================== */
+      header {
+        position: relative;
+        top: auto;
+        width: 100%;
+        flex-direction: column;
+        align-items: stretch;
+        justify-content: flex-start;
+        gap: 10px;
+        padding: 12px;
+        padding-top: calc(12px + env(safe-area-inset-top));
+        background: rgba(11, 15, 25, 0.88);
+        backdrop-filter: blur(16px);
+        -webkit-backdrop-filter: blur(16px);
+      }
+
+      header .brand {
+        width: 100%;
+        min-width: 0;
+      }
+
+      header h1 {
+        font-size: 17px;
+        line-height: 1.3;
+        letter-spacing: -0.3px;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+
+      header h1 svg {
+        width: 20px;
+        height: 20px;
+        flex-shrink: 0;
+      }
+
+      header .status {
+        margin-top: 3px;
+        font-size: 11px;
+        line-height: 1.4;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+
+      header .status-dot {
+        width: 6px;
+        height: 6px;
+        flex-shrink: 0;
+      }
+
+      /*
+         六等分网格：
+         第一行：出站国家(3) | IP类型(3)
+         第二行：出站协议(6)
+         第三行：GITHUB(2) | 更新节点(2) | 管理员(2)
+      */
+      header .btn-group {
+        display: grid;
+        grid-template-columns: repeat(6, minmax(0, 1fr));
+        align-items: center;
+        justify-content: stretch;
+        width: 100%;
+        min-width: 0;
+        margin: 0;
+        gap: 6px;
+      }
+
+      header .btn-group > * {
+        grid-column: span 2;
+        width: 100%;
+        min-width: 0;
+        max-width: 100%;
+        margin: 0;
+      }
+
+      header .btn-group > .routing-select-wrapper.has-select {
+        grid-column: span 3;
+      }
+
+      header .btn-group > .routing-select-wrapper:not(.has-select),
+      header .btn-group > .routing-protocol-group {
+        grid-column: 1 / -1;
+        justify-content: center;
+        gap: 14px;
+      }
+
+      header .routing-select-wrapper,
+      header .routing-select-wrapper.has-select {
+        display: flex;
+        align-items: center;
+        width: 100%;
+        min-width: 0;
+        max-width: 100%;
+        height: 38px;
+        padding: 0 8px;
+        gap: 5px;
+        border-radius: 8px;
+        font-size: 12px;
+        white-space: nowrap;
+      }
+
+      header .routing-select-wrapper.has-select::after {
+        right: 10px;
+        width: 6px;
+        height: 6px;
+      }
+
+      header .routing-select-wrapper > span,
+      header .routing-select-wrapper > label {
+        flex-shrink: 0;
+        font-size: 12px;
+      }
+
+      header .routing-select-wrapper select,
+      header #header_routing_country,
+      header #header_routing_ip_type {
+        flex: 1 1 0%;
+        width: 0;
+        min-width: 0;
+        max-width: 100%;
+        height: 36px;
+        padding: 0 16px 0 0;
+        font-size: 16px;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        overflow: hidden;
+      }
+
+      header .routing-select-wrapper label,
+      header .routing-protocol-group label {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 5px;
+        min-height: 34px;
+        cursor: pointer;
+      }
+
+      header .btn-group input[type='checkbox'] {
+        width: 16px;
+        height: 16px;
+        margin: 0;
+        flex-shrink: 0;
+        accent-color: #818cf8;
+      }
+
+      header .btn-group > button,
+      header .btn-group > a:not(.btn-telegram),
+      header .btn-group > .dropdown > button {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 100%;
+        min-width: 0;
+        height: 38px;
+        min-height: 38px;
+        padding: 0 5px;
+        gap: 4px;
+        border-radius: 8px;
+        font-size: 12px;
+        font-weight: 600;
+        white-space: nowrap;
+      }
+
+      header .btn-group > button svg,
+      header .btn-group > a svg,
+      header .btn-group > .dropdown > button svg {
+        width: 15px;
+        height: 15px;
+        flex-shrink: 0;
+      }
+
+      header .btn-group > .dropdown {
+        display: flex;
+        position: relative;
+        min-width: 0;
+        width: 100%;
+      }
+
+      header .btn-group .dropdown-menu {
+        left: auto;
+        right: 0;
+        min-width: 150px;
+        max-width: calc(100vw - 24px);
+        z-index: 110;
+      }
+
+      header .btn-group .dropdown-menu button,
+      header .btn-group .dropdown-menu a {
+        min-height: 38px;
+        font-size: 13px;
+      }
+
+      header .btn-telegram {
+        display: none !important;
+      }
+
+      /* ========================================
+         3. 统计区：固定一行三张小卡片
+         ======================================== */
+      .stats {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 7px;
+        width: 100%;
+        margin-bottom: 12px;
+      }
+
+      .stats .stat {
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        align-items: center;
+        min-width: 0;
+        min-height: 70px;
+        padding: 10px 4px;
+        border-radius: 10px;
+        text-align: center;
+      }
+
+      .stats .stat-info {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        width: 100%;
+        min-width: 0;
+        gap: 4px;
+      }
+
+      .stats .stat strong {
+        margin: 0;
+        max-width: 100%;
+        font-size: clamp(18px, 5.2vw, 22px);
+        font-weight: 700;
+        line-height: 1.2;
+        letter-spacing: -0.5px;
+        font-variant-numeric: tabular-nums;
+        overflow-wrap: anywhere;
+      }
+
+      .stats .stat span {
+        font-size: 11px;
+        font-weight: 500;
+        line-height: 1.4;
+        letter-spacing: -0.3px;
+        white-space: normal;
+        overflow-wrap: anywhere;
+        text-align: center;
+      }
+
+      .stats .stat-icon-wrapper {
+        display: none;
+      }
+
+      /* ========================================
+         4. 当前活动连接卡片
+         ======================================== */
+      .active-node-section {
+        width: 100%;
+        min-width: 0;
+        margin-bottom: 12px;
+      }
+
+      .active-card {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        justify-content: flex-start;
+        width: 100%;
+        min-width: 0;
+        padding: 14px;
+        gap: 12px;
+        border-radius: 12px;
+        box-shadow: 0 4px 16px rgba(99, 102, 241, 0.10);
+      }
+
+      .active-card-info {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        width: 100%;
+        min-width: 0;
+        gap: 10px;
+      }
+
+      .active-card-details {
+        flex: 1 1 180px;
+        min-width: 0;
+        max-width: 100%;
+        gap: 5px;
+      }
+
+      .active-card-title {
+        font-size: 12px;
+        letter-spacing: 0.5px;
+        gap: 6px;
+      }
+
+      .active-card-value {
+        max-width: 100%;
+        font-size: 18px;
+        line-height: 1.4;
+        white-space: normal;
+        word-break: break-word;
+        overflow-wrap: anywhere;
+      }
+
+      .active-card-meta {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px 12px;
+        font-size: 12px;
+        line-height: 1.6;
+      }
+
+      .active-card-meta span {
+        min-width: 0;
+        max-width: 100%;
+        overflow-wrap: anywhere;
+      }
+
+      .active-card button {
+        width: 100%;
+        min-height: 38px;
+        font-size: 13px;
+        border-radius: 8px;
+      }
+
+      /* ========================================
+         5. 节点筛选工具栏
+         ======================================== */
+      .toolbar {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        align-items: center;
+        width: 100%;
+        min-width: 0;
+        padding: 10px;
+        margin-bottom: 12px;
+        gap: 8px;
+        background: var(--bg-surface);
+        border: 1px solid var(--border-color);
+        border-radius: 12px;
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
+      }
+
+      .toolbar > * {
+        min-width: 0;
+        max-width: 100%;
+        margin: 0;
+      }
+
+      .toolbar > .compact-select {
+        display: flex;
+        width: 100%;
+        min-width: 0;
+      }
+
+      .toolbar .compact-select::after {
+        right: 12px;
+        width: 6px;
+        height: 6px;
+      }
+
+      .toolbar select {
+        width: 100%;
+        min-width: 0;
+        max-width: 100%;
+        height: 40px;
+        padding: 0 28px 0 10px;
+        border-radius: 8px;
+        font-size: 16px;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        overflow: hidden;
+      }
+
+      /* 协议筛选独占一行 */
+      .toolbar > .protocol-filter-group {
+        grid-column: 1 / -1;
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        width: 100%;
+        min-width: 0;
+        height: 42px;
+        padding: 3px 8px;
+        gap: 8px;
+        font-size: 12px;
+      }
+
+      .toolbar .protocol-filter-title {
+        margin-right: 4px;
+        font-size: 12px;
+        flex-shrink: 0;
+      }
+
+      .toolbar .protocol-toggle {
+        flex: 1 1 0%;
+        min-width: 0;
+        max-width: 110px;
+        height: 34px;
+        min-height: 34px;
+        padding: 0 12px;
+        font-size: 13px;
+        border-radius: 7px;
+      }
+
+      /* 搜索框独占一行，覆盖桌面端 min-width: 250px */
+      .toolbar > input,
+      .toolbar > .search-wrapper {
+        grid-column: 1 / -1;
+        width: 100%;
+        min-width: 0;
+      }
+
+      .toolbar input {
+        width: 100%;
+        min-width: 0;
+        max-width: 100%;
+        height: 40px;
+        padding: 0 12px;
+        border-radius: 8px;
+        font-size: 16px;
+      }
+
+      .toolbar input::placeholder {
+        font-size: 13px;
+      }
+
+      /* 两个批量测试按钮各占半行 */
+      .toolbar > button {
+        grid-column: span 1;
+        width: 100%;
+        min-width: 0;
+        height: 40px;
+        padding: 0 6px;
+        gap: 5px;
+        font-size: 13px;
+        border-radius: 8px;
+        white-space: nowrap;
+      }
+
+      .toolbar > button svg {
+        width: 16px;
+        height: 16px;
+        flex-shrink: 0;
+      }
+
+      /* 兼容两个批量按钮已有独立包裹容器的情况 */
+      .toolbar > .batch-actions {
+        grid-column: 1 / -1;
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px;
+      }
+
+      .toolbar > .batch-actions button {
+        width: 100%;
+        min-width: 0;
+        height: 40px;
+        padding: 0 6px;
+        font-size: 13px;
+      }
+
+      /* ========================================
+         6. 节点表格卡片化：解除桌面端表格宽度限制
+         ======================================== */
+      .table-wrapper {
+        display: block;
+        width: 100%;
+        min-width: 0;
+        max-width: 100%;
+        background: transparent;
+        border: none;
+        border-radius: 0;
+        box-shadow: none;
+        overflow: visible;
+        backdrop-filter: none;
+        -webkit-backdrop-filter: none;
+      }
+
+      .table-wrapper .table-container {
+        display: block;
+        width: 100%;
+        min-width: 0;
+        max-width: 100%;
+        overflow: visible;
+      }
+
+      .table-container .nodes-table {
+        display: block;
+        width: 100%;
+        min-width: 0;
+        max-width: 100%;
+        table-layout: auto;
+        border-collapse: separate;
+        border-spacing: 0;
+        background: transparent;
+      }
+
+      /* 视觉隐藏表头，保留表头文本供辅助技术读取 */
+      .nodes-table thead {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        margin: -1px;
+        overflow: hidden;
+        clip: rect(0, 0, 0, 0);
+        clip-path: inset(50%);
+        white-space: nowrap;
+        border: 0;
+      }
+
+      .nodes-table colgroup {
+        display: none;
+      }
+
+      .nodes-table tbody#rows {
+        display: flex;
+        flex-direction: column;
+        width: 100%;
+        min-width: 0;
+        gap: 10px;
+      }
+
+      /*
+         每个节点的卡片布局：
+         ┌─────────────────────────────┐
+         │ 状态          延迟      协议 │
+         │ IP地址:端口                  │
+         │ 物理位置                     │
+         │ ASN                         │
+         │ 运营主体                     │
+         │ 网络质量          IP类型     │
+         │ ─────────────────────────── │
+         │     测试      |     连接     │
+         └─────────────────────────────┘
+      */
+      .nodes-table tbody#rows > tr {
+        display: grid;
+        grid-template-columns: repeat(6, minmax(0, 1fr));
+        grid-template-areas:
+          'status  status  latency latency proto   proto'
+          'address address address address address address'
+          'location location location location location location'
+          'asn     asn     asn     asn     asn     asn'
+          'owner   owner   owner   owner   owner   owner'
+          'quality quality quality iptype  iptype  iptype'
+          'actions actions actions actions actions actions';
+        align-items: center;
+        width: 100%;
+        min-width: 0;
+        max-width: 100%;
+        padding: 12px;
+        gap: 7px 8px;
+        background: var(--bg-surface);
+        border: 1px solid var(--border-color);
+        border-radius: 12px;
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.14);
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
+        overflow: hidden;
+        transition: background 0.2s ease, border-color 0.2s ease;
+      }
+
+      .nodes-table tbody#rows > tr:hover {
+        background: var(--bg-surface);
+      }
+
+      /* 重置所有桌面端 col-* 固定宽度和单元格样式 */
+      .nodes-table tbody#rows > tr > td {
+        display: flex;
+        align-items: center;
+        justify-content: flex-start;
+        flex-wrap: wrap;
+        gap: 4px 8px;
+        width: auto;
+        min-width: 0;
+        max-width: 100%;
+        height: auto;
+        padding: 0;
+        margin: 0;
+        background: transparent;
+        border: 0;
+        font-size: 13px;
+        line-height: 1.5;
+        text-align: left;
+        white-space: normal;
+        word-break: normal;
+        overflow-wrap: anywhere;
+      }
+
+      .nodes-table tbody#rows > tr > td > * {
+        min-width: 0;
+        max-width: 100%;
+      }
+
+      .nodes-table tbody#rows > tr > td .mono,
+      .nodes-table tbody#rows > tr > td .wrap-cell,
+      .nodes-table tbody#rows > tr > td .nowrap-cell {
+        white-space: normal;
+        word-break: normal;
+        overflow-wrap: anywhere;
+      }
+
+      /* ========================================
+         7. 节点卡片：第一行状态、延迟、协议
+         ======================================== */
+      .nodes-table tbody#rows > tr > .col-status {
+        grid-area: status;
+        justify-content: flex-start;
+      }
+
+      .nodes-table tbody#rows > tr > .col-latency {
+        grid-area: latency;
+        justify-content: center;
+        text-align: center;
+        font-weight: 600;
+      }
+
+      .nodes-table tbody#rows > tr > .col-proto {
+        grid-area: proto;
+        justify-content: flex-end;
+        text-align: right;
+      }
+
+      .nodes-table .badge {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 5px;
+        padding: 4px 8px;
+        font-size: 11px;
+        line-height: 1.3;
+        border-radius: 6px;
+        white-space: nowrap;
+      }
+
+      .nodes-table .badge-pulse {
+        width: 5px;
+        height: 5px;
+        flex-shrink: 0;
+      }
+
+      .nodes-table .latency-val {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 3px;
+        padding: 5px 7px;
+        font-size: 13px;
+        line-height: 1.2;
+        font-weight: 700;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+
+      .nodes-table .proto-badge {
+        min-width: 46px;
+        padding: 4px 10px;
+        font-size: 11px;
+        line-height: 1.3;
+        letter-spacing: 0.3px;
+      }
+
+      /* ========================================
+         8. 节点卡片：地址和详细信息
+         ======================================== */
+      .nodes-table tbody#rows > tr > .col-address {
+        grid-area: address;
+        margin: 2px 0 1px;
+        color: var(--text-primary);
+        font-family: 'JetBrains Mono', Consolas, monospace;
+        font-size: 16px;
+        font-weight: 700;
+        line-height: 1.5;
+        letter-spacing: -0.4px;
+        white-space: normal;
+        word-break: normal;
+        overflow-wrap: anywhere;
+        user-select: text;
+        -webkit-user-select: text;
+      }
+
+      .nodes-table tbody#rows .col-address .mono,
+      .nodes-table tbody#rows .col-address a,
+      .nodes-table tbody#rows .col-address span:not(.badge) {
+        max-width: 100%;
+        color: #e2e8f0;
+        font-size: 16px;
+        font-weight: 700;
+        line-height: 1.5;
+        white-space: normal;
+        overflow-wrap: anywhere;
+      }
+
+      .nodes-table tbody#rows > tr > .col-location {
+        grid-area: location;
+        font-size: 13px;
+        color: var(--text-primary);
+        padding-bottom: 7px;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+      }
+
+      .nodes-table tbody#rows > tr > .col-asn {
+        grid-area: asn;
+      }
+
+      .nodes-table tbody#rows > tr > .col-owner {
+        grid-area: owner;
+      }
+
+      .nodes-table tbody#rows > tr > .col-quality {
+        grid-area: quality;
+      }
+
+      .nodes-table tbody#rows > tr > .col-ip-type {
+        grid-area: iptype;
+      }
+
+      .nodes-table tbody#rows > tr > .col-asn,
+      .nodes-table tbody#rows > tr > .col-owner,
+      .nodes-table tbody#rows > tr > .col-quality,
+      .nodes-table tbody#rows > tr > .col-ip-type {
+        align-items: baseline;
+        gap: 4px 8px;
+        color: var(--text-secondary);
+        font-size: 12px;
+        line-height: 1.5;
+        white-space: normal;
+        overflow-wrap: anywhere;
+      }
+
+      .nodes-table tbody#rows .col-asn .mono,
+      .nodes-table tbody#rows .col-owner .mono {
+        font-size: 12px;
+        color: var(--text-secondary);
+      }
+
+      /* 使用现有 col-* 类生成字段标签，无需 JS 添加 data-label */
+      .nodes-table tbody#rows .col-location::before,
+      .nodes-table tbody#rows .col-asn::before,
+      .nodes-table tbody#rows .col-owner::before,
+      .nodes-table tbody#rows .col-quality::before,
+      .nodes-table tbody#rows .col-ip-type::before {
+        display: inline-block;
+        flex: 0 0 auto;
+        color: var(--text-secondary);
+        font-family: inherit;
+        font-size: 11px;
+        font-weight: 500;
+        line-height: 1.5;
+        white-space: nowrap;
+        opacity: 0.8;
+      }
+
+      .nodes-table tbody#rows .col-location::before {
+        content: '位置';
+      }
+
+      .nodes-table tbody#rows .col-asn::before {
+        content: 'ASN';
+      }
+
+      .nodes-table tbody#rows .col-owner::before {
+        content: '运营主体';
+      }
+
+      .nodes-table tbody#rows .col-quality::before {
+        content: '网络质量';
+      }
+
+      .nodes-table tbody#rows .col-ip-type::before {
+        content: 'IP类型';
+      }
+
+      /* ========================================
+         9. 节点卡片：操作按钮
+         ======================================== */
+      .nodes-table tbody#rows > tr > .col-actions {
+        grid-area: actions;
+        display: flex;
+        align-items: center;
+        justify-content: stretch;
+        gap: 8px;
+        width: 100%;
+        min-width: 0;
+        margin-top: 2px;
+        padding-top: 10px;
+        border-top: 1px solid var(--border-color);
+      }
+
+      .nodes-table .col-actions .table-actions {
+        display: flex;
+        align-items: center;
+        justify-content: stretch;
+        width: 100%;
+        min-width: 0;
+        gap: 8px;
+      }
+
+      .nodes-table .col-actions button,
+      .nodes-table .col-actions .connect-btn,
+      .nodes-table .col-actions .test-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex: 1 1 0%;
+        width: auto;
+        min-width: 0;
+        height: 38px;
+        min-height: 38px;
+        padding: 0 8px;
+        border-radius: 8px;
+        font-size: 13px;
+        font-weight: 600;
+        gap: 6px;
+        white-space: nowrap;
+      }
+
+      .nodes-table .col-actions .connect-btn:not(:disabled) {
+        background: rgba(99, 102, 241, 0.10);
+      }
+
+      .nodes-table .col-actions .test-btn:not(:disabled) {
+        background: rgba(16, 185, 129, 0.08);
+      }
+
+      .nodes-table .col-actions button svg {
+        width: 15px;
+        height: 15px;
+        flex-shrink: 0;
+      }
+
+      /* ========================================
+         10. 当前连接节点高亮及空数据状态
+         ======================================== */
+      .nodes-table tbody#rows > tr.active-row {
+        position: relative;
+        z-index: 1;
+        background: var(--active-row-bg) !important;
+        border-color: rgba(16, 185, 129, 0.50);
+        outline: 1px solid var(--success) !important;
+        outline-offset: -1px;
+        box-shadow: 0 0 16px rgba(16, 185, 129, 0.10);
+      }
+
+      .nodes-table tbody#rows > tr.active-row > td {
+        border-top: 0;
+        border-bottom: 0;
+      }
+
+      .nodes-table tbody#rows > tr.active-row > .col-location {
+        border-bottom: 1px solid rgba(16, 185, 129, 0.18);
+      }
+
+      .nodes-table tbody#rows > tr.active-row > .col-actions {
+        border-top: 1px solid rgba(16, 185, 129, 0.22);
+      }
+
+      /* 兼容加载中、无匹配节点、空列表等 colspan 行 */
+      .nodes-table tbody#rows > tr > td[colspan] {
+        grid-column: 1 / -1;
+        grid-row: 1 / -1;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        width: 100%;
+        min-height: 80px;
+        padding: 20px 10px;
+        color: var(--text-secondary);
+        font-size: 13px;
+        line-height: 1.6;
+        text-align: center;
+        white-space: normal;
+      }
+
+      /* ========================================
+         11. 分页栏
+         ======================================== */
+      main .pagination-container {
+        display: flex;
+        flex-direction: row;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: center;
+        width: 100%;
+        min-width: 0;
+        max-width: 100%;
+        margin-top: 14px;
+        padding: 12px 0;
+        gap: 8px;
+        font-size: 12px;
+        text-align: center;
+      }
+
+      main .pagination-container > * {
+        min-width: 0;
+        max-width: 100%;
+      }
+
+      main .pagination-container .pagination-info {
+        flex: 1 1 100%;
+        width: 100%;
+        font-size: 12px;
+        line-height: 1.6;
+        text-align: center;
+        color: var(--text-secondary);
+      }
+
+      main .pagination-container .pagination-controls,
+      main .pagination-container .pagination-buttons,
+      main .pagination-container .page-buttons {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: center;
+        max-width: 100%;
+        gap: 6px;
+      }
+
+      main .pagination-container button,
+      main .pagination-container .page-btn,
+      main .pagination-container a {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+        min-width: 36px;
+        min-height: 38px;
+        height: 38px;
+        padding: 0 10px;
+        border-radius: 8px;
+        font-size: 13px;
+        white-space: nowrap;
+        touch-action: manipulation;
+      }
+
+      main .pagination-container select,
+      main .pagination-container input {
+        width: auto;
+        min-width: 0;
+        max-width: 100%;
+        height: 38px;
+        padding: 0 8px;
+        border-radius: 8px;
+        font-size: 16px;
+      }
+
+      main .pagination-container input[type='number'] {
+        width: 68px;
+        text-align: center;
+      }
+
+      /* ========================================
+         12. 弹窗与表单适配
+         ======================================== */
+      body .modal-content {
+        width: calc(100vw - 24px);
+        min-width: 0;
+        max-width: calc(100vw - 24px);
+        max-height: calc(100vh - 32px);
+        max-height: calc(100dvh - 32px);
+        margin-left: auto;
+        margin-right: auto;
+        padding: 16px;
+        border-radius: 14px;
+        overflow-x: hidden;
+        overflow-y: auto;
+        overscroll-behavior: contain;
+        -webkit-overflow-scrolling: touch;
+        overflow-wrap: anywhere;
+      }
+
+      body .modal-content > * {
+        min-width: 0;
+        max-width: 100%;
+      }
+
+      body .modal-content h2,
+      body .modal-content h3 {
+        font-size: 17px;
+        line-height: 1.4;
+      }
+
+      body .modal-content input:not([type='checkbox']):not([type='radio']),
+      body .modal-content select,
+      body .modal-content textarea {
+        width: 100%;
+        min-width: 0;
+        max-width: 100%;
+        min-height: 40px;
+        font-size: 16px;
+      }
+
+      body .modal-content button {
+        min-height: 38px;
+        font-size: 13px;
+      }
+
+      body .modal-content .modal-actions,
+      body .modal-content .modal-footer {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+      }
+
+      body .modal-content .modal-actions button,
+      body .modal-content .modal-footer button {
+        flex: 1 1 100px;
+        min-width: 0;
+      }
+
+      body .modal-content pre,
+      body .modal-content code {
+        max-width: 100%;
+        white-space: pre-wrap;
+        word-break: break-word;
+        overflow-wrap: anywhere;
+      }
+    }
   </style>
 </head>
 <body>
@@ -4282,17 +5322,12 @@ INDEX_HTML = r"""<!doctype html>
       </label>
     </div>
     <div class="dropdown">
-      <button id="github_btn" class="btn-primary" style="background: rgba(255, 255, 255, 0.08); border: 1px solid var(--border-color); color: var(--text-primary);">
+      <a id="github_btn" href="https://github.com/kystor/aimili-vpngate" target="_blank" class="btn-primary" style="background: rgba(255, 255, 255, 0.08); border: 1px solid var(--border-color); color: var(--text-primary); text-decoration: none; display: inline-flex; align-items: center; justify-content: center; padding: 0 14px; box-sizing: border-box;">
         <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" viewBox="0 0 16 16" style="vertical-align: middle; margin-right: 4px;"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.012 8.012 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
         GITHUB
-        <svg xmlns="http://www.w3.org/2000/svg" style="width:12px; height:12px; margin-left: 2px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="3"><path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" /></svg>
-      </button>
-      <div id="github_dropdown" class="dropdown-content">
-        <a href="https://github.com/baoweise-bot/aimili-vpngate" target="_blank">正式版</a>
-        <a href="https://github.com/baoweise-bot/aimili-vpngate/tree/bate" target="_blank">测试版</a>
-      </div>
+      </a>
     </div>
-    <a href="https://t.me/arestemple" target="_blank" class="btn-telegram">
+    <a href="https://t.me/arestemple" target="_blank" class="btn-telegram" style="display: none;">
       <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" viewBox="0 0 16 16" style="vertical-align: middle; margin-right: 4px;"><path d="M16 8A8 8 0 1 1 0 8a8 8 0 0 1 16 0zM8.287 5.906c-.778.324-2.334.994-4.666 2.01-.378.15-.577.298-.595.442-.03.243.275.339.69.47l.175.055c.408.133.958.288 1.243.294.26.006.549-.1.868-.32 2.179-1.471 3.304-2.214 3.374-2.23.05-.012.12-.026.166.016.047.041.042.12.037.141-.03.129-1.227 1.241-1.846 1.817-.193.18-.33.307-.358.336-.063.065-.129.13-.19.193-.34.347-.597.609-.043.974.265.175.474.319.684.457.228.15.457.301.765.503.074.049.143.098.207.143.297.206.58.404.916.373.195-.018.398-.2.502-.754.25-1.332.74-4.22.842-5.281.01-.088.001-.22-.103-.312-.104-.092-.252-.09-.323-.087a1.52 1.52 0 0 0-.254.04z"/></svg>
       Telegram
     </a>
@@ -4596,7 +5631,7 @@ INDEX_HTML = r"""<!doctype html>
     </div>
   </div>
 
-  <div class="vps-promo-tab" onclick="openAdModal()">VPS购买推荐</div>
+  <div class="vps-promo-tab" onclick="openAdModal()" style="display: none;">VPS购买推荐</div>
 
   <!-- Source Modal (API 源管理) -->
   <div id="source_modal" class="modal">
@@ -4874,73 +5909,515 @@ const translateIpType = t => {
 
 const translateCountry = c => {
   const dict = {
-    "Japan": "日本",
-    "Korea Republic of": "韩国",
-    "Korea": "韩国",
-    "Republic of Korea": "韩国",
-    "Thailand": "泰国",
-    "United States": "美国",
-    "United Kingdom": "英国",
-    "Russian Federation": "俄罗斯",
-    "Russian": "俄罗斯",
-    "Viet Nam": "越南",
-    "Vietnam": "越南",
-    "China": "中国",
-    "Taiwan": "台湾",
-    "Taiwan Province of China": "台湾",
-    "Hong Kong": "香港",
-    "Singapore": "新加坡",
-    "Malaysia": "马来西亚",
-    "Indonesia": "印度尼西亚",
-    "India": "印度",
-    "Philippines": "菲律宾",
-    "Australia": "澳大利亚",
-    "New Zealand": "新西兰",
-    "Canada": "加拿大",
-    "Ukraine": "乌克兰",
-    "France": "法国",
-    "Germany": "德国",
-    "Netherlands": "荷兰",
-    "Sweden": "瑞典",
-    "Norway": "挪威",
-    "Spain": "西班牙",
-    "Turkey": "土耳其",
-    "South Africa": "南非",
-    "Brazil": "巴西",
+    "Afghanistan": "阿富汗",
+    "Åland Islands": "奥兰群岛",
+    "Aland Islands": "奥兰群岛",
+    "Åland": "奥兰群岛",
+    "Aland": "奥兰群岛",
+    "Albania": "阿尔巴尼亚",
+    "Algeria": "阿尔及利亚",
+    "American Samoa": "美属萨摩亚",
+    "Andorra": "安道尔",
+    "Angola": "安哥拉",
+    "Anguilla": "安圭拉",
+    "Antarctica": "南极洲",
+    "Antigua and Barbuda": "安提瓜和巴布达",
+    "Antigua & Barbuda": "安提瓜和巴布达",
     "Argentina": "阿根廷",
-    "Chile": "智利",
-    "Mexico": "墨西哥",
-    "Egypt": "埃及",
-    "Romania": "罗马尼亚",
-    "Poland": "波兰",
-    "Kazakhstan": "哈萨克斯坦",
-    "Georgia": "格鲁吉亚",
-    "Mongolia": "蒙古",
-    "Saudi Arabia": "沙特阿拉伯",
-    "Iran": "伊朗",
-    "Iraq": "伊拉克",
-    "Colombia": "哥伦比亚",
-    "Cambodia": "柬埔寨",
-    "Ireland": "爱尔兰",
-    "Italy": "意大利",
-    "Switzerland": "瑞士",
-    "Belgium": "比利时",
+    "Armenia": "亚美尼亚",
+    "Aruba": "阿鲁巴",
+    "Australia": "澳大利亚",
     "Austria": "奥地利",
-    "Denmark": "丹麦",
-    "Finland": "芬兰",
-    "Portugal": "葡萄牙",
-    "Greece": "希腊",
+    "Azerbaijan": "阿塞拜疆",
+    "Bahamas": "巴哈马",
+    "The Bahamas": "巴哈马",
+    "Bahamas, The": "巴哈马",
+    "Bahrain": "巴林",
+    "Bangladesh": "孟加拉国",
+    "Barbados": "巴巴多斯",
+    "Belarus": "白俄罗斯",
+    "Belgium": "比利时",
+    "Belize": "伯利兹",
+    "Benin": "贝宁",
+    "Bermuda": "百慕大",
+    "Bhutan": "不丹",
+    "Bolivia": "玻利维亚",
+    "Bolivia, Plurinational State of": "玻利维亚",
+    "Bolivia Plurinational State of": "玻利维亚",
+    "Bolivia (Plurinational State of)": "玻利维亚",
+    "Plurinational State of Bolivia": "玻利维亚",
+    "Bonaire, Sint Eustatius and Saba": "荷兰加勒比区",
+    "Bonaire Sint Eustatius and Saba": "荷兰加勒比区",
+    "Bonaire, St. Eustatius and Saba": "荷兰加勒比区",
+    "Caribbean Netherlands": "荷兰加勒比区",
+    "Bonaire": "博奈尔",
+    "Sint Eustatius": "圣尤斯特歇斯",
+    "Saba": "萨巴",
+    "Bosnia and Herzegovina": "波黑",
+    "Bosnia & Herzegovina": "波黑",
+    "Bosnia and Hercegovina": "波黑",
+    "Bosnia-Herzegovina": "波黑",
+    "Botswana": "博茨瓦纳",
+    "Bouvet Island": "布韦岛",
+    "Brazil": "巴西",
+    "British Indian Ocean Territory": "英属印度洋领地",
+    "British Virgin Islands": "英属维尔京群岛",
+    "Brunei": "文莱",
+    "Brunei Darussalam": "文莱",
+    "Bulgaria": "保加利亚",
+    "Burkina Faso": "布基纳法索",
+    "Burma": "缅甸",
+    "Burundi": "布隆迪",
+    "Cabo Verde": "佛得角",
+    "Cape Verde": "佛得角",
+    "Cambodia": "柬埔寨",
+    "Cameroon": "喀麦隆",
+    "Canada": "加拿大",
+    "Cayman Islands": "开曼群岛",
+    "The Cayman Islands": "开曼群岛",
+    "Central African Republic": "中非共和国",
+    "Chad": "乍得",
+    "Chile": "智利",
+    "China": "中国",
+    "People's Republic of China": "中国",
+    "China, People's Republic of": "中国",
+    "China Mainland": "中国大陆",
+    "Mainland China": "中国大陆",
+    "Christmas Island": "圣诞岛",
+    "Cocos (Keeling) Islands": "科科斯（基林）群岛",
+    "Cocos Islands": "科科斯（基林）群岛",
+    "Cocos Keeling Islands": "科科斯（基林）群岛",
+    "Colombia": "哥伦比亚",
+    "Comoros": "科摩罗",
+    "Congo": "刚果（布）",
+    "Republic of the Congo": "刚果（布）",
+    "Republic of Congo": "刚果（布）",
+    "Congo, Republic of the": "刚果（布）",
+    "Congo Republic of the": "刚果（布）",
+    "Congo, Republic of": "刚果（布）",
+    "Congo-Brazzaville": "刚果（布）",
+    "Congo (Brazzaville)": "刚果（布）",
+    "Congo, The Democratic Republic of the": "刚果（金）",
+    "Congo The Democratic Republic of the": "刚果（金）",
+    "Congo, Democratic Republic of the": "刚果（金）",
+    "Congo Democratic Republic of the": "刚果（金）",
+    "Congo, Democratic Republic of": "刚果（金）",
+    "Congo (the Democratic Republic of the)": "刚果（金）",
+    "Democratic Republic of the Congo": "刚果（金）",
+    "Democratic Republic of Congo": "刚果（金）",
+    "Congo-Kinshasa": "刚果（金）",
+    "Congo (Kinshasa)": "刚果（金）",
+    "DR Congo": "刚果（金）",
+    "DRC": "刚果（金）",
+    "Zaire": "刚果（金）",
+    "Cook Islands": "库克群岛",
+    "Costa Rica": "哥斯达黎加",
+    "Côte d'Ivoire": "科特迪瓦",
+    "Côte d’Ivoire": "科特迪瓦",
+    "Cote d'Ivoire": "科特迪瓦",
+    "Cote d’Ivoire": "科特迪瓦",
+    "Cote dIvoire": "科特迪瓦",
+    "Cote d Ivoire": "科特迪瓦",
+    "Ivory Coast": "科特迪瓦",
+    "Croatia": "克罗地亚",
+    "Croatia (Hrvatska)": "克罗地亚",
+    "Cuba": "古巴",
+    "Curaçao": "库拉索",
+    "Curacao": "库拉索",
+    "Cyprus": "塞浦路斯",
     "Czech Republic": "捷克",
+    "Czechia": "捷克",
+    "Denmark": "丹麦",
+    "Djibouti": "吉布提",
+    "Dominica": "多米尼克",
+    "Dominican Republic": "多米尼加共和国",
+    "Ecuador": "厄瓜多尔",
+    "Egypt": "埃及",
+    "El Salvador": "萨尔瓦多",
+    "Equatorial Guinea": "赤道几内亚",
+    "Eritrea": "厄立特里亚",
+    "Estonia": "爱沙尼亚",
+    "Eswatini": "斯威士兰",
+    "Swaziland": "斯威士兰",
+    "Ethiopia": "埃塞俄比亚",
+    "Falkland Islands": "福克兰群岛",
+    "Falkland Islands (Malvinas)": "福克兰群岛",
+    "Falkland Islands Malvinas": "福克兰群岛",
+    "Malvinas Islands": "福克兰群岛",
+    "Faroe Islands": "法罗群岛",
+    "Faeroe Islands": "法罗群岛",
+    "Fiji": "斐济",
+    "Finland": "芬兰",
+    "France": "法国",
+    "French Guiana": "法属圭亚那",
+    "French Guiana (French)": "法属圭亚那",
+    "French Polynesia": "法属波利尼西亚",
+    "French Southern Territories": "法属南部领地",
+    "French Southern and Antarctic Lands": "法属南部领地",
+    "Gabon": "加蓬",
+    "Gambia": "冈比亚",
+    "The Gambia": "冈比亚",
+    "Gambia, The": "冈比亚",
+    "Georgia": "格鲁吉亚",
+    "Germany": "德国",
+    "Ghana": "加纳",
+    "Gibraltar": "直布罗陀",
+    "Greece": "希腊",
+    "Greenland": "格陵兰",
+    "Grenada": "格林纳达",
+    "Guadeloupe": "瓜德罗普",
+    "Guam": "关岛",
+    "Guatemala": "危地马拉",
+    "Guernsey": "根西",
+    "Guinea": "几内亚",
+    "Guinea-Bissau": "几内亚比绍",
+    "Guinea Bissau": "几内亚比绍",
+    "Guyana": "圭亚那",
+    "Haiti": "海地",
+    "Heard Island and McDonald Islands": "赫德岛和麦克唐纳群岛",
+    "Heard Island and McDonald Islands (Australia)": "赫德岛和麦克唐纳群岛",
+    "Heard and McDonald Islands": "赫德岛和麦克唐纳群岛",
+    "Holy See": "梵蒂冈",
+    "Holy See (Vatican City State)": "梵蒂冈",
+    "Holy See Vatican City State": "梵蒂冈",
+    "Honduras": "洪都拉斯",
+    "Hong Kong": "香港",
+    "Hong Kong SAR": "香港",
+    "Hong Kong SAR China": "香港",
+    "Hong Kong, China": "香港",
+    "Hong Kong China": "香港",
+    "Hong Kong Special Administrative Region of China": "香港",
     "Hungary": "匈牙利",
+    "Iceland": "冰岛",
+    "India": "印度",
+    "Indonesia": "印度尼西亚",
+    "Iran": "伊朗",
+    "Iran, Islamic Republic of": "伊朗",
+    "Iran Islamic Republic of": "伊朗",
+    "Iran (Islamic Republic of)": "伊朗",
+    "Islamic Republic of Iran": "伊朗",
+    "Iraq": "伊拉克",
+    "Ireland": "爱尔兰",
+    "Republic of Ireland": "爱尔兰",
+    "Isle of Man": "马恩岛",
+    "Isle Of Man": "马恩岛",
     "Israel": "以色列",
-    "United Arab Emirates": "阿联酋",
-    "UAE": "阿联酋",
+    "Italy": "意大利",
+    "Jamaica": "牙买加",
+    "Japan": "日本",
+    "Jersey": "泽西",
+    "Jordan": "约旦",
+    "Kazakhstan": "哈萨克斯坦",
+    "Kenya": "肯尼亚",
+    "Kiribati": "基里巴斯",
+    "Korea": "韩国",
+    "Korea Republic of": "韩国",
+    "Korea, Republic of": "韩国",
+    "Korea (Republic of)": "韩国",
+    "Korea, South": "韩国",
+    "Korea South": "韩国",
+    "Korea (South)": "韩国",
+    "Republic of Korea": "韩国",
+    "South Korea": "韩国",
+    "ROK": "韩国",
+    "Korea, Democratic People's Republic of": "朝鲜",
+    "Korea Democratic People's Republic of": "朝鲜",
+    "Korea, Democratic People’s Republic of": "朝鲜",
+    "Korea Democratic Peoples Republic of": "朝鲜",
+    "Korea (Democratic People's Republic of)": "朝鲜",
+    "Democratic People's Republic of Korea": "朝鲜",
+    "Democratic People’s Republic of Korea": "朝鲜",
+    "Korea, North": "朝鲜",
+    "Korea North": "朝鲜",
+    "Korea (North)": "朝鲜",
+    "North Korea": "朝鲜",
+    "DPRK": "朝鲜",
+    "Kuwait": "科威特",
+    "Kyrgyzstan": "吉尔吉斯斯坦",
+    "Kyrgyz Republic": "吉尔吉斯斯坦",
+    "Laos": "老挝",
+    "Lao People's Democratic Republic": "老挝",
+    "Lao People’s Democratic Republic": "老挝",
+    "Lao Peoples Democratic Republic": "老挝",
+    "Lao PDR": "老挝",
+    "Latvia": "拉脱维亚",
+    "Lebanon": "黎巴嫩",
+    "Lesotho": "莱索托",
+    "Liberia": "利比里亚",
+    "Libya": "利比亚",
+    "Libyan Arab Jamahiriya": "利比亚",
+    "Liechtenstein": "列支敦士登",
+    "Lithuania": "立陶宛",
+    "Luxembourg": "卢森堡",
     "Macao": "澳门",
     "Macau": "澳门",
-    "Iceland": "冰岛",
-    "Luxembourg": "卢森堡"
+    "Macao SAR": "澳门",
+    "Macau SAR": "澳门",
+    "Macao SAR China": "澳门",
+    "Macau SAR China": "澳门",
+    "Macao, China": "澳门",
+    "Macau, China": "澳门",
+    "Macao China": "澳门",
+    "Macao Special Administrative Region of China": "澳门",
+    "Macedonia": "北马其顿",
+    "North Macedonia": "北马其顿",
+    "Republic of North Macedonia": "北马其顿",
+    "Republic of Macedonia": "北马其顿",
+    "Macedonia, The Former Yugoslav Republic of": "北马其顿",
+    "Macedonia The Former Yugoslav Republic of": "北马其顿",
+    "Macedonia (the former Yugoslav Republic of)": "北马其顿",
+    "The Former Yugoslav Republic of Macedonia": "北马其顿",
+    "Macedonia (FYROM)": "北马其顿",
+    "FYROM": "北马其顿",
+    "Madagascar": "马达加斯加",
+    "Malawi": "马拉维",
+    "Malaysia": "马来西亚",
+    "Maldives": "马尔代夫",
+    "Mali": "马里",
+    "Malta": "马耳他",
+    "Marshall Islands": "马绍尔群岛",
+    "Martinique": "马提尼克",
+    "Mauritania": "毛里塔尼亚",
+    "Mauritius": "毛里求斯",
+    "Mayotte": "马约特",
+    "Mexico": "墨西哥",
+    "Micronesia": "密克罗尼西亚",
+    "Micronesia, Federated States of": "密克罗尼西亚",
+    "Micronesia Federated States of": "密克罗尼西亚",
+    "Micronesia (Federated States of)": "密克罗尼西亚",
+    "Federated States of Micronesia": "密克罗尼西亚",
+    "Moldova": "摩尔多瓦",
+    "Moldova, Republic of": "摩尔多瓦",
+    "Moldova Republic of": "摩尔多瓦",
+    "Moldova (Republic of)": "摩尔多瓦",
+    "Republic of Moldova": "摩尔多瓦",
+    "Monaco": "摩纳哥",
+    "Mongolia": "蒙古",
+    "Montenegro": "黑山",
+    "Montserrat": "蒙特塞拉特",
+    "Morocco": "摩洛哥",
+    "Mozambique": "莫桑比克",
+    "Myanmar": "缅甸",
+    "Myanmar (Burma)": "缅甸",
+    "Namibia": "纳米比亚",
+    "Nauru": "瑙鲁",
+    "Nepal": "尼泊尔",
+    "Netherlands": "荷兰",
+    "The Netherlands": "荷兰",
+    "Netherlands (Kingdom of the)": "荷兰",
+    "Kingdom of the Netherlands": "荷兰",
+    "Holland": "荷兰",
+    "New Caledonia": "新喀里多尼亚",
+    "New Zealand": "新西兰",
+    "Nicaragua": "尼加拉瓜",
+    "Niger": "尼日尔",
+    "Nigeria": "尼日利亚",
+    "Niue": "纽埃",
+    "Norfolk Island": "诺福克岛",
+    "Northern Mariana Islands": "北马里亚纳群岛",
+    "Northern Marianas": "北马里亚纳群岛",
+    "Norway": "挪威",
+    "Oman": "阿曼",
+    "Pakistan": "巴基斯坦",
+    "Palau": "帕劳",
+    "Palestine": "巴勒斯坦",
+    "Palestine, State of": "巴勒斯坦",
+    "Palestine State of": "巴勒斯坦",
+    "State of Palestine": "巴勒斯坦",
+    "Palestinian Territory": "巴勒斯坦",
+    "Palestinian Territories": "巴勒斯坦",
+    "Palestinian Territory, Occupied": "巴勒斯坦",
+    "Palestinian Territory Occupied": "巴勒斯坦",
+    "Occupied Palestinian Territory": "巴勒斯坦",
+    "Panama": "巴拿马",
+    "Papua New Guinea": "巴布亚新几内亚",
+    "Paraguay": "巴拉圭",
+    "Peru": "秘鲁",
+    "Philippines": "菲律宾",
+    "The Philippines": "菲律宾",
+    "Pitcairn": "皮特凯恩群岛",
+    "Pitcairn Islands": "皮特凯恩群岛",
+    "Pitcairn Island": "皮特凯恩群岛",
+    "Poland": "波兰",
+    "Portugal": "葡萄牙",
+    "Puerto Rico": "波多黎各",
+    "Qatar": "卡塔尔",
+    "Réunion": "留尼汪",
+    "Reunion": "留尼汪",
+    "Reunion Island": "留尼汪",
+    "Romania": "罗马尼亚",
+    "Russia": "俄罗斯",
+    "Russian": "俄罗斯",
+    "Russian Federation": "俄罗斯",
+    "Rwanda": "卢旺达",
+    "Saint Barthélemy": "圣巴泰勒米",
+    "Saint Barthelemy": "圣巴泰勒米",
+    "St. Barthélemy": "圣巴泰勒米",
+    "St. Barthelemy": "圣巴泰勒米",
+    "Saint Helena": "圣赫勒拿",
+    "St. Helena": "圣赫勒拿",
+    "Saint Helena, Ascension and Tristan da Cunha": "圣赫勒拿、阿森松和特里斯坦-达库尼亚",
+    "Saint Helena Ascension and Tristan da Cunha": "圣赫勒拿、阿森松和特里斯坦-达库尼亚",
+    "Saint Kitts and Nevis": "圣基茨和尼维斯",
+    "Saint Kitts & Nevis": "圣基茨和尼维斯",
+    "St. Kitts and Nevis": "圣基茨和尼维斯",
+    "Saint Lucia": "圣卢西亚",
+    "St. Lucia": "圣卢西亚",
+    "Saint Martin": "法属圣马丁",
+    "Saint Martin (French part)": "法属圣马丁",
+    "Saint Martin French part": "法属圣马丁",
+    "French Saint Martin": "法属圣马丁",
+    "St. Martin": "法属圣马丁",
+    "Saint Pierre and Miquelon": "圣皮埃尔和密克隆",
+    "Saint Pierre & Miquelon": "圣皮埃尔和密克隆",
+    "St. Pierre and Miquelon": "圣皮埃尔和密克隆",
+    "Saint Vincent and the Grenadines": "圣文森特和格林纳丁斯",
+    "Saint Vincent and Grenadines": "圣文森特和格林纳丁斯",
+    "Saint Vincent & the Grenadines": "圣文森特和格林纳丁斯",
+    "St. Vincent and the Grenadines": "圣文森特和格林纳丁斯",
+    "Samoa": "萨摩亚",
+    "Western Samoa": "萨摩亚",
+    "San Marino": "圣马力诺",
+    "Sao Tome and Principe": "圣多美和普林西比",
+    "São Tomé and Príncipe": "圣多美和普林西比",
+    "São Tomé & Príncipe": "圣多美和普林西比",
+    "Sao Tome & Principe": "圣多美和普林西比",
+    "Saudi Arabia": "沙特阿拉伯",
+    "Senegal": "塞内加尔",
+    "Serbia": "塞尔维亚",
+    "Republic of Serbia": "塞尔维亚",
+    "Seychelles": "塞舌尔",
+    "Sierra Leone": "塞拉利昂",
+    "Singapore": "新加坡",
+    "Sint Maarten": "荷属圣马丁",
+    "Sint Maarten (Dutch part)": "荷属圣马丁",
+    "Sint Maarten Dutch part": "荷属圣马丁",
+    "Saint Martin (Dutch part)": "荷属圣马丁",
+    "Dutch Sint Maarten": "荷属圣马丁",
+    "Slovakia": "斯洛伐克",
+    "Slovak Republic": "斯洛伐克",
+    "Slovenia": "斯洛文尼亚",
+    "Solomon Islands": "所罗门群岛",
+    "Somalia": "索马里",
+    "South Africa": "南非",
+    "South Georgia and the South Sandwich Islands": "南乔治亚和南桑威奇群岛",
+    "South Georgia and South Sandwich Islands": "南乔治亚和南桑威奇群岛",
+    "South Georgia & South Sandwich Islands": "南乔治亚和南桑威奇群岛",
+    "South Sudan": "南苏丹",
+    "Spain": "西班牙",
+    "Sri Lanka": "斯里兰卡",
+    "Sudan": "苏丹",
+    "Suriname": "苏里南",
+    "Svalbard and Jan Mayen": "斯瓦尔巴和扬马延",
+    "Svalbard and Jan Mayen Islands": "斯瓦尔巴和扬马延",
+    "Svalbard & Jan Mayen": "斯瓦尔巴和扬马延",
+    "Svalbard": "斯瓦尔巴群岛",
+    "Jan Mayen": "扬马延岛",
+    "Sweden": "瑞典",
+    "Switzerland": "瑞士",
+    "Syria": "叙利亚",
+    "Syrian Arab Republic": "叙利亚",
+    "Taiwan": "台湾",
+    "Taiwan Province of China": "台湾",
+    "Taiwan, Province of China": "台湾",
+    "Taiwan (Province of China)": "台湾",
+    "Taiwan, China": "台湾",
+    "Taiwan China": "台湾",
+    "Tajikistan": "塔吉克斯坦",
+    "Tanzania": "坦桑尼亚",
+    "Tanzania, United Republic of": "坦桑尼亚",
+    "Tanzania United Republic of": "坦桑尼亚",
+    "Tanzania (United Republic of)": "坦桑尼亚",
+    "United Republic of Tanzania": "坦桑尼亚",
+    "Thailand": "泰国",
+    "Timor-Leste": "东帝汶",
+    "Timor Leste": "东帝汶",
+    "East Timor": "东帝汶",
+    "Togo": "多哥",
+    "Tokelau": "托克劳",
+    "Tonga": "汤加",
+    "Trinidad and Tobago": "特立尼达和多巴哥",
+    "Trinidad & Tobago": "特立尼达和多巴哥",
+    "Tunisia": "突尼斯",
+    "Turkey": "土耳其",
+    "Türkiye": "土耳其",
+    "Turkiye": "土耳其",
+    "Republic of Türkiye": "土耳其",
+    "Republic of Turkey": "土耳其",
+    "Turkmenistan": "土库曼斯坦",
+    "Turks and Caicos Islands": "特克斯和凯科斯群岛",
+    "Turks & Caicos Islands": "特克斯和凯科斯群岛",
+    "Tuvalu": "图瓦卢",
+    "Uganda": "乌干达",
+    "Ukraine": "乌克兰",
+    "United Arab Emirates": "阿联酋",
+    "UAE": "阿联酋",
+    "U.A.E.": "阿联酋",
+    "United Kingdom": "英国",
+    "United Kingdom of Great Britain and Northern Ireland": "英国",
+    "Great Britain": "英国",
+    "Britain": "英国",
+    "UK": "英国",
+    "U.K.": "英国",
+    "United States": "美国",
+    "United States of America": "美国",
+    "USA": "美国",
+    "U.S.A.": "美国",
+    "U.S.": "美国",
+    "United States Minor Outlying Islands": "美国本土外小岛屿",
+    "US Minor Outlying Islands": "美国本土外小岛屿",
+    "U.S. Minor Outlying Islands": "美国本土外小岛屿",
+    "United States Virgin Islands": "美属维尔京群岛",
+    "US Virgin Islands": "美属维尔京群岛",
+    "U.S. Virgin Islands": "美属维尔京群岛",
+    "Uruguay": "乌拉圭",
+    "Uzbekistan": "乌兹别克斯坦",
+    "Vanuatu": "瓦努阿图",
+    "Vatican": "梵蒂冈",
+    "Vatican City": "梵蒂冈",
+    "Vatican City State": "梵蒂冈",
+    "Vatican City State (Holy See)": "梵蒂冈",
+    "Venezuela": "委内瑞拉",
+    "Venezuela, Bolivarian Republic of": "委内瑞拉",
+    "Venezuela Bolivarian Republic of": "委内瑞拉",
+    "Venezuela (Bolivarian Republic of)": "委内瑞拉",
+    "Bolivarian Republic of Venezuela": "委内瑞拉",
+    "Viet Nam": "越南",
+    "Vietnam": "越南",
+    "Virgin Islands, British": "英属维尔京群岛",
+    "Virgin Islands British": "英属维尔京群岛",
+    "Virgin Islands (British)": "英属维尔京群岛",
+    "Virgin Islands, U.S.": "美属维尔京群岛",
+    "Virgin Islands U.S.": "美属维尔京群岛",
+    "Virgin Islands, US": "美属维尔京群岛",
+    "Virgin Islands US": "美属维尔京群岛",
+    "Virgin Islands (U.S.)": "美属维尔京群岛",
+    "Virgin Islands (US)": "美属维尔京群岛",
+    "Wallis and Futuna": "瓦利斯和富图纳",
+    "Wallis and Futuna Islands": "瓦利斯和富图纳",
+    "Wallis & Futuna": "瓦利斯和富图纳",
+    "Western Sahara": "西撒哈拉",
+    "Yemen": "也门",
+    "Zambia": "赞比亚",
+    "Zimbabwe": "津巴布韦",
+    "Kosovo": "科索沃",
+    "Republic of Kosovo": "科索沃",
+    "Netherlands Antilles": "荷属安的列斯",
+    "Serbia and Montenegro": "塞尔维亚和黑山",
+    "Yugoslavia": "南斯拉夫",
+    "East Africa": "东非",
+    "Europe": "欧洲",
+    "European Union": "欧盟",
+    "Asia": "亚洲",
+    "Asia/Pacific Region": "亚太地区",
+    "Asia Pacific Region": "亚太地区",
+    "Anonymous Proxy": "匿名代理",
+    "Satellite Provider": "卫星网络提供商",
+    "Other Country": "其他国家或地区",
+    "Unknown": "未知",
+    "Unknown Country": "未知国家或地区"
   };
-  return dict[c] || c || "-";
+  return dict[c] || dict[(c || "").trim()] || c || "-";
 };
 
 const translateStatus = s => {
