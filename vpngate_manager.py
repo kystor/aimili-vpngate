@@ -21,6 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 import concurrent.futures
+from collections import deque
 import sys
 import uuid
 from datetime import datetime, timezone, timedelta
@@ -140,6 +141,21 @@ proxy_health_failures = 0
 last_active_ping_time = 0.0
 last_active_latency = 0
 PROXY_HEALTH_FAILURE_THRESHOLD = 3
+RECONNECT_BACKOFF_STEPS = (60, 120, 300)  # 重试间隔封顶 5 分钟
+LOG_MAX_BYTES = int(os.environ.get("LOG_MAX_BYTES", str(5 * 1024 * 1024)))
+LOG_BACKUP_COUNT = int(os.environ.get("LOG_BACKUP_COUNT", "3"))
+LOG_QUERY_LIMIT = int(os.environ.get("LOG_QUERY_LIMIT", "300"))
+JSON_LOG_TOTAL_MAX_BYTES = int(os.environ.get("JSON_LOG_TOTAL_MAX_BYTES", str(30 * 1024 * 1024)))
+ROUTE_TABLE = os.environ.get("AIMILI_ROUTE_TABLE", "100")
+active_openvpn_interface = "tun0"
+connection_in_progress = False
+inventory_in_progress = False
+reconnect_failures = 0
+next_reconnect_at = 0.0
+emergency_refresh_requested = False
+active_connection_generation = 0
+_policy_route_created = False
+_policy_rule_created = False
 
 last_collector_heartbeat = 0.0
 last_checker_heartbeat = 0.0
@@ -275,7 +291,7 @@ def load_ui_config() -> dict[str, Any]:
             "routing_mode": "auto",
             "force_country": "",
             "routing_ip_type": "all",
-            "routing_protocol": ["udp"],
+            "routing_protocol": ["tcp", "udp"],
             "connection_enabled": True,
             "fixed_node_id": ""
         }
@@ -370,6 +386,19 @@ def cleanup_old_logs(logs_dir: Path) -> None:
                     if now - path.stat().st_mtime > three_days_sec:
                         with lock:
                             path.unlink()
+        # 总量上限：超过预算时从最旧文件开始删，避免当天刷屏撑爆磁盘
+        today_name = time.strftime("%Y-%m-%d", time.localtime()) + ".json"
+        files = sorted((x for x in logs_dir.glob("*.json") if x.name != today_name),
+                       key=lambda x: x.stat().st_mtime)
+        total = sum(x.stat().st_size for x in files)
+        for path in files:
+            if total <= JSON_LOG_TOTAL_MAX_BYTES:
+                break
+            size = path.stat().st_size
+            with lock:
+                path.unlink()
+            total -= size
+            print(f"[清理] JSON 日志总量超限，已删除最旧日志: {path.name}", flush=True)
     except Exception as e:
         print(f"[清理错误] 清理旧日志失败: {e}", flush=True)
 
@@ -383,7 +412,7 @@ def log_to_json(level: str, module: str, message: str) -> None:
             "timestamp": shanghai_now_str(),
             "level": level,
             "module": module,
-            "message": message
+            "message": str(message)[:2048]
         }
         with lock:
             with open(log_file, "a", encoding="utf-8") as f:
@@ -402,13 +431,13 @@ def read_recent_logs(logs_dir: Path, hours: int = 24) -> list[dict[str, Any]]:
     now = datetime.now(SHANGHAI_TZ)
     cutoff = now - timedelta(hours=hours)
     start_date = cutoff.date()
-    entries: list[dict[str, Any]] = []
+    entries: deque[dict[str, Any]] = deque(maxlen=max(1, LOG_QUERY_LIMIT))
 
     try:
         log_files = sorted(logs_dir.glob("*.json"))
     except Exception as e:
         print(f"[日志读取错误] 无法列出日志文件: {e}", flush=True)
-        return entries
+        return []
 
     for log_file in log_files:
         try:
@@ -435,8 +464,8 @@ def read_recent_logs(logs_dir: Path, hours: int = 24) -> list[dict[str, Any]]:
         except Exception as e:
             print(f"[日志读取错误] 读取日志文件失败 {log_file.name}: {e}", flush=True)
 
-    entries.sort(key=lambda item: item.get("timestamp", ""))
-    return entries
+    result = sorted(entries, key=lambda item: item.get("timestamp", ""))
+    return result
 
 def set_state(**updates: Any) -> None:
     state = get_state()
@@ -450,6 +479,9 @@ def get_state() -> dict[str, Any]:
     state = read_json(STATE_FILE, {})
     state["active_openvpn_node_id"] = active_openvpn_node_id
     state["is_connecting"] = is_connecting
+    state["next_reconnect_at"] = next_reconnect_at
+    state["reconnect_failures"] = reconnect_failures
+    state["active_openvpn_interface"] = active_openvpn_interface
     state.setdefault("api_url", API_URL)
     state.setdefault("target_valid_nodes", TARGET_VALID_NODES)
     state.setdefault("fetch_interval_seconds", FETCH_INTERVAL_SECONDS)
@@ -485,7 +517,7 @@ def get_state() -> dict[str, Any]:
     state["routing_mode"] = ui_cfg.get("routing_mode", "auto")
     state["force_country"] = ui_cfg.get("force_country", "")
     state["routing_ip_type"] = ui_cfg.get("routing_ip_type", "all")
-    state["routing_protocol"] = normalize_routing_protocols(ui_cfg.get("routing_protocol", ["udp"]))
+    state["routing_protocol"] = normalize_routing_protocols(ui_cfg.get("routing_protocol", ["tcp", "udp"]))
     state["connection_enabled"] = ui_cfg.get("connection_enabled", True)
     state["fixed_node_id"] = ui_cfg.get("fixed_node_id", "")
     source_pool = load_source_pool()
@@ -1086,7 +1118,7 @@ def normalize_routing_protocols(value: Any) -> list[str]:
         proto = normalize_protocol_name(item)
         if proto and proto not in protocols:
             protocols.append(proto)
-    return protocols or ["udp"]
+    return protocols or ["tcp", "udp"]
 
 def node_protocol(node: dict[str, Any]) -> str:
     return normalize_protocol_name(node.get("proto"))
@@ -1718,50 +1750,123 @@ def run_openvpn_until_ready(config_file: str, keep_alive: bool, route_nopull: bo
     return ok, message, process
 
 
-def setup_policy_routing(interface: str = "tun0") -> None:
+def _rp_filter_path(name: str) -> Path:
+    return Path(f"/proc/sys/net/ipv4/conf/{name}/rp_filter")
+
+def _save_network_baseline(interface: str) -> None:
+    """首次修改 rp_filter 前记录原值，之后不覆盖最初的备份。"""
+    baseline_file = DATA_DIR / "network_baseline.json"
+    if baseline_file.exists():
+        return
+    baseline: dict[str, str] = {}
     try:
-        subprocess.run(["ip", "rule", "del", "table", "100"], capture_output=True, timeout=2)
-    except Exception:
+        for line in Path("/etc/aimilivpn-network-baseline").read_text(encoding="utf-8").splitlines():
+            if "=" in line:
+                k, v = line.strip().split("=", 1)
+                baseline[k] = v
+    except OSError:
         pass
+    for name in ("all", "default", interface):
+        if name in baseline:
+            continue
+        try:
+            baseline[name] = _rp_filter_path(name).read_text(encoding="utf-8").strip()
+        except OSError:
+            pass
+    if baseline:
+        try:
+            DATA_DIR.mkdir(exist_ok=True, parents=True)
+            baseline_file.write_text(json.dumps(baseline, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+
+def _restore_network_baseline() -> None:
+    """恢复 rp_filter 原值；若管理员后来改过（当前值不是我们设的 2）则保留新值。"""
+    baseline_file = DATA_DIR / "network_baseline.json"
     try:
-        subprocess.run(["ip", "route", "flush", "table", "100"], capture_output=True, timeout=2)
+        baseline = json.loads(baseline_file.read_text(encoding="utf-8"))
     except Exception:
-        pass
-    
-    success = False
+        return
+    for name, original in baseline.items():
+        try:
+            current = _rp_filter_path(name).read_text(encoding="utf-8").strip()
+            if current == "2" and str(original) != "2":
+                subprocess.run(["sysctl", "-w", f"net.ipv4.conf.{name}.rp_filter={original}"],
+                               capture_output=True, timeout=2)
+        except Exception:
+            pass
+
+def setup_policy_routing(interface: str = "tun0") -> bool:
+    """配置策略路由，明确返回成功/失败；不清空整张表、不动别人的规则。"""
+    # 表里已有不是我们建的默认路由时，拒绝覆盖，避免影响同机其他服务
+    global _policy_route_created, _policy_rule_created
+    try:
+        query = subprocess.run(["ip", "route", "show", "table", ROUTE_TABLE],
+                               capture_output=True, text=True, timeout=2)
+        if query.returncode != 0:
+            print(f"[路由配置失败] 查询路由表 {ROUTE_TABLE} 失败，不继续配置", flush=True)
+            return False
+        existing = query.stdout.strip()
+    except Exception as e:
+        print(f"[路由配置失败] 查询路由表 {ROUTE_TABLE} 异常: {e}，不继续配置", flush=True)
+        return False
+    own_route = f"default dev {interface}"
+    if existing and own_route not in existing:
+        msg = f"路由表 {ROUTE_TABLE} 已有其他默认路由（{existing.splitlines()[0]}），拒绝覆盖"
+        print(f"[路由配置失败] {msg}", flush=True)
+        log_to_json("ERROR", "Routing", msg)
+        return False
+
+    _save_network_baseline(interface)
     for attempt in range(1, 4):
         try:
-            subprocess.run(["ip", "route", "add", "default", "dev", interface, "table", "100"], check=True, timeout=2)
-            subprocess.run(["ip", "rule", "add", "oif", interface, "table", "100"], check=True, timeout=2)
-            # 配置反向路径过滤 rp_filter 为 loose 模式 (2)，防止回包被内核静默丢弃
-            for proc_path in ["all", "default", interface]:
-                try:
-                    subprocess.run(["sysctl", "-w", f"net.ipv4.conf.{proc_path}.rp_filter=2"], capture_output=True, timeout=2)
-                except Exception:
-                    pass
+            if own_route not in existing:
+                subprocess.run(["ip", "route", "add", "default", "dev", interface, "table", ROUTE_TABLE],
+                               check=True, timeout=2)
+                _policy_route_created = True
+            # 规则按行精确匹配：同一条规则同时含 oif 与 lookup 表号
+            rules = subprocess.run(["ip", "rule", "show"], capture_output=True, text=True, timeout=2).stdout
+            rule_exists = any(f"oif {interface}" in line and f"lookup {ROUTE_TABLE}" in line
+                              for line in rules.splitlines())
+            if not rule_exists:
+                subprocess.run(["ip", "rule", "add", "oif", interface, "table", ROUTE_TABLE],
+                               check=True, timeout=2)
+                _policy_rule_created = True
+            for proc_path in ("all", "default", interface):
+                subprocess.run(["sysctl", "-w", f"net.ipv4.conf.{proc_path}.rp_filter=2"],
+                               capture_output=True, timeout=2)
             print(f"[policy_routing] Enabled policy routing for interface {interface} (attempt {attempt} success)", flush=True)
-            success = True
-            break
+            return True
         except Exception as e:
             print(f"[policy_routing] Attempt {attempt} failed to enable policy routing: {e}", flush=True)
             time.sleep(1)
-            
-    if not success:
-        print("[路由配置失败] [错误代码 3003] [ERR_ROUTE_TABLE_ADD_FAILED] 策略路由配置失败。原因: 无法向路由表 100 添加默认路由，这可能会导致通过 VPN 接口的出站路由无法正常解析。请检查系统是否支持策略路由、iproute2 工具是否完整，以及是否具有 root 权限。", flush=True)
-        log_to_json("ERROR", "Routing", "[错误代码 3003] [ERR_ROUTE_TABLE_ADD_FAILED] 策略路由配置失败。原因: 无法向路由表 100 添加默认路由")
 
-def cleanup_policy_routing() -> None:
+    print("[路由配置失败] [错误代码 3003] [ERR_ROUTE_TABLE_ADD_FAILED] 策略路由配置失败，请检查 iproute2 与 root 权限。", flush=True)
+    log_to_json("ERROR", "Routing", "[错误代码 3003] [ERR_ROUTE_TABLE_ADD_FAILED] 策略路由配置失败")
+    return False
+
+def cleanup_policy_routing(interface: str = "tun0") -> None:
+    """只删除本程序创建的规则和路由，并恢复 rp_filter 原值。"""
+    global _policy_route_created, _policy_rule_created
     try:
-        subprocess.run(["ip", "rule", "del", "table", "100"], capture_output=True, timeout=2)
-        subprocess.run(["ip", "route", "flush", "table", "100"], capture_output=True, timeout=2)
-        print("[policy_routing] Cleared policy routing table 100", flush=True)
+        if _policy_rule_created:
+            subprocess.run(["ip", "rule", "del", "oif", interface, "table", ROUTE_TABLE],
+                           capture_output=True, timeout=2)
+            _policy_rule_created = False
+        if _policy_route_created:
+            subprocess.run(["ip", "route", "del", "default", "dev", interface, "table", ROUTE_TABLE],
+                           capture_output=True, timeout=2)
+            _policy_route_created = False
+        print(f"[policy_routing] Cleared own policy routing (table {ROUTE_TABLE}, {interface})", flush=True)
     except Exception:
         pass
+    _restore_network_baseline()
 
 def stop_active_openvpn() -> None:
-    global active_openvpn_process, active_openvpn_node_id
+    global active_openvpn_process, active_openvpn_node_id, active_connection_generation
+    active_connection_generation += 1
     with lock:
-        cleanup_policy_routing()
+        cleanup_policy_routing(active_openvpn_interface)
         stop_process(active_openvpn_process)
         active_openvpn_process = None
         active_openvpn_node_id = ""
@@ -1782,7 +1887,7 @@ def filter_nodes_for_routing(nodes: list[dict[str, Any]], ui_cfg: dict[str, Any]
     if routing_ip_type != "all":
         filtered = [node for node in filtered if str(node.get("ip_type") or "").strip() == routing_ip_type]
 
-    return apply_protocol_filter(filtered, ui_cfg.get("routing_protocol", ["udp"]))
+    return apply_protocol_filter(filtered, ui_cfg.get("routing_protocol", ["tcp", "udp"]))
 
 def count_available_nodes_for_routing(nodes: list[dict[str, Any]], ui_cfg: dict[str, Any]) -> int:
     routed_nodes = filter_nodes_for_routing(nodes, ui_cfg)
@@ -2256,19 +2361,19 @@ def start_system_update() -> tuple[bool, str]:
     threading.Thread(target=worker, daemon=True).start()
     return True, "已在后台启动系统更新，更新期间服务可能自动重启"
 
-def auto_switch_node(attempt: int = 0) -> None:
-    global is_connecting
+def auto_switch_node(attempt: int = 0) -> str:
+    global is_connecting, emergency_refresh_requested
     if attempt >= 3:
-        print("[自动切换] 连续切换失败 3 次，停止本轮自动切换", flush=True)
-        return
+        print("[自动切换] 连续切换失败 3 次，停止本轮自动切换，等待看门狗安排下一轮", flush=True)
+        return "retry_later"
 
     ui_cfg = load_ui_config()
     if not ui_cfg.get("connection_enabled", True):
         print("[自动切换] 当前已关闭自动连接，不执行切换", flush=True)
-        return
+        return "disabled"
     if ui_cfg.get("routing_mode") == "fixed_ip":
         print("[自动切换] 当前是固定节点模式，不执行自动切换", flush=True)
-        return
+        return "fixed_mode"
 
     with lock:
         nodes = read_json(NODES_FILE, [])
@@ -2287,7 +2392,8 @@ def auto_switch_node(attempt: int = 0) -> None:
                 node["active"] = False
             write_json(NODES_FILE, nodes)
         set_state(active_openvpn_node_id="", last_check_message=msg)
-        return
+        emergency_refresh_requested = True
+        return "no_candidate"
 
     next_node = candidates[0]
     msg = f"准备自动切换到节点 {next_node['id']}"
@@ -2296,18 +2402,23 @@ def auto_switch_node(attempt: int = 0) -> None:
     with lock:
         is_connecting = False
     try:
-        connect_node(str(next_node["id"]))
+        result = connect_node(str(next_node["id"]))
+        if result.startswith("BUSY"):
+            return "busy"
+        return "connected"
     except Exception as exc:
         print(f"[自动切换] 节点 {next_node['id']} 连接失败: {exc}", flush=True)
         log_to_json("WARNING", "VPN", f"自动切换失败: {exc}")
-        auto_switch_node(attempt + 1)
+        return auto_switch_node(attempt + 1)
 
 def connect_node(node_id: str) -> str:
     global active_openvpn_process, active_openvpn_node_id, is_connecting, proxy_health_failures
+    global connection_in_progress, active_openvpn_interface, reconnect_failures, next_reconnect_at, active_connection_generation
     acquired_heavy_lock = False
     with lock:
-        if is_connecting:
-            return "已有连接任务正在执行"
+        if connection_in_progress:
+            return "BUSY: 已有连接任务正在执行"
+        connection_in_progress = True
         is_connecting = True
 
     try:
@@ -2319,7 +2430,7 @@ def connect_node(node_id: str) -> str:
             raise ValueError(f"未找到节点: {node_id}")
 
         ui_cfg = load_ui_config()
-        allowed_protocols = set(normalize_routing_protocols(ui_cfg.get("routing_protocol", ["udp"])))
+        allowed_protocols = set(normalize_routing_protocols(ui_cfg.get("routing_protocol", ["tcp", "udp"])))
         if node_protocol(node) not in allowed_protocols:
             raise RuntimeError("当前协议筛选不允许连接这个节点")
 
@@ -2361,9 +2472,22 @@ def connect_node(node_id: str) -> str:
         with lock:
             active_openvpn_process = process
             active_openvpn_node_id = node_id
+            active_openvpn_interface = "tun0"
+            active_connection_generation += 1
+        proxy_server.TUN_DEVICE = active_openvpn_interface
 
         set_state(active_node_latency="配置路由", last_check_message="正在设置策略路由")
-        setup_policy_routing("tun0")
+        if not setup_policy_routing(active_openvpn_interface):
+            stop_active_openvpn()
+            for item in nodes:
+                item["active"] = False
+                if item.get("id") == node_id:
+                    item["probe_status"] = "unavailable"
+                    item["probe_message"] = "策略路由配置失败"
+            write_json(NODES_FILE, nodes)
+            set_state(active_openvpn_node_id="", is_connecting=False,
+                      active_node_latency="路由失败", last_check_message="策略路由配置失败，未连接")
+            raise RuntimeError("策略路由配置失败")
 
         global last_active_ping_time, last_active_latency
         last_active_ping_time = time.time()
@@ -2407,13 +2531,27 @@ def connect_node(node_id: str) -> str:
             )
 
         latency_text = f"{last_active_latency} ms" if last_active_latency > 0 else "未测出延迟"
-        set_state(
-            active_openvpn_node_id=node_id,
-            is_connecting=False,
-            active_node_latency=latency_text,
-            last_check_message=f"节点 {node_id} 已连接",
-        )
-        log_to_json("INFO", "VPN", f"节点 {node_id} 连接成功")
+        if proxy_result["ok"]:
+            reconnect_failures = 0
+            next_reconnect_at = 0.0
+            set_state(
+                active_openvpn_node_id=node_id,
+                is_connecting=False,
+                active_node_latency=latency_text,
+                last_check_message=f"节点 {node_id} 已连接，出口已验证",
+            )
+            log_to_json("INFO", "VPN", f"节点 {node_id} 连接成功，出口已验证")
+        else:
+            # 隧道已建立但出口未确认：不报成功，让健康检查尽快复查
+            if proxy_result.get("kind") != "local_proxy":
+                proxy_health_failures = max(proxy_health_failures, PROXY_HEALTH_FAILURE_THRESHOLD - 1)
+            set_state(
+                active_openvpn_node_id=node_id,
+                is_connecting=False,
+                active_node_latency=latency_text,
+                last_check_message=f"节点 {node_id} 隧道已建立，出口待确认",
+            )
+            log_to_json("WARNING", "VPN", f"节点 {node_id} 隧道已建立但出口未确认: {proxy_result.get('error', '')}")
         schedule_followup_tests(FOLLOWUP_TEST_BATCH_SIZE)
         return f"Connected {node_id}"
     finally:
@@ -2421,15 +2559,17 @@ def connect_node(node_id: str) -> str:
             heavy_task_lock.release()
         with lock:
             is_connecting = False
+            connection_in_progress = False
 
 def run_node_inventory_job(*, force: bool, disconnect_active: bool, full_refresh: bool) -> str:
-    global is_connecting
+    global is_connecting, inventory_in_progress
     ensure_dirs()
     if not maintain_job_lock.acquire(blocking=False):
         return "节点维护已在进行中"
 
     with lock:
         is_connecting = True
+        inventory_in_progress = True
 
     heavy_task_acquired = False
     try:
@@ -2539,6 +2679,7 @@ def run_node_inventory_job(*, force: bool, disconnect_active: bool, full_refresh
             heavy_task_lock.release()
         with lock:
             is_connecting = False
+            inventory_in_progress = False
         maintain_job_lock.release()
 
 def maintain_valid_nodes(force: bool = False) -> str:
@@ -2548,7 +2689,7 @@ def run_node_refresh(force: bool = False, disconnect_active: bool = False) -> st
     return run_node_inventory_job(force=force, disconnect_active=disconnect_active, full_refresh=True)
 
 def collector_loop() -> None:
-    global last_collector_heartbeat
+    global last_collector_heartbeat, emergency_refresh_requested
     while True:
         last_collector_heartbeat = time.time()
         try:
@@ -2561,7 +2702,11 @@ def collector_loop() -> None:
             if should_run_daily_source_scan(now):
                 run_source_scan(force=False)
                 continue
-            should_refresh, refresh_reason = should_trigger_auto_refresh(current_state, routed_valid_nodes, now)
+            if emergency_refresh_requested:
+                emergency_refresh_requested = False
+                should_refresh, refresh_reason = True, "emergency_no_candidate"
+            else:
+                should_refresh, refresh_reason = should_trigger_auto_refresh(current_state, routed_valid_nodes, now)
             set_state(
                 valid_nodes=total_valid_nodes,
                 routed_valid_nodes=routed_valid_nodes,
@@ -6553,6 +6698,7 @@ def check_proxy_health() -> dict[str, Any]:
         diag_msg = diag[1] if diag else f"端口 {LOCAL_PROXY_PORT} 连接失败，原因: {e}"
         return {
             "ok": False,
+            "kind": "local_proxy",
             "error": f"代理服务未运行 ({diag_msg})"
         }
     finally:
@@ -6563,11 +6709,12 @@ def check_proxy_health() -> dict[str, Any]:
                 pass
 
     # 2. 检测虚拟网卡 tun0 是否存在 (Linux 下)
-    tun_path = Path("/sys/class/net/tun0")
+    tun_path = Path(f"/sys/class/net/{active_openvpn_interface}")
     if sys.platform.startswith("linux") and not tun_path.exists():
         return {
             "ok": False,
-            "error": "[错误代码 3004] [ERR_ROUTE_DEV_NOT_FOUND] VPN 虚拟网卡 (tun0) 未启用，请确保当前已成功连接 VPN 节点"
+            "kind": "tun_missing",
+            "error": f"[错误代码 3004] [ERR_ROUTE_DEV_NOT_FOUND] VPN 虚拟网卡 ({active_openvpn_interface}) 未启用，请确保当前已成功连接 VPN 节点"
         }
 
     # 3. 使用 curl 通过本地 SOCKS5 代理接口测试 IP 与实际延迟
@@ -6608,7 +6755,7 @@ def check_proxy_health() -> dict[str, Any]:
                             total_time_str, http_code = time_info
                             if http_code == "200" and ip:
                                 latency_ms = int(float(total_time_str) * 1000)
-                                return {"ok": True, "ip": ip, "latency_ms": latency_ms}
+                                return {"ok": True, "kind": "ok", "ip": ip, "latency_ms": latency_ms}
             except Exception:
                 pass
         return None
@@ -6655,26 +6802,103 @@ def check_proxy_health() -> dict[str, Any]:
         if not port_still_listening:
             diag = vpn_utils.diagnose_local_obstructions(LOCAL_PROXY_PORT, host=LOCAL_PROXY_HOST)
             if diag:
-                return {"ok": False, "error": f"出口连接测试失败 | 本机诊断结果: {diag[1]}"}
+                return {"ok": False, "kind": "local_proxy", "error": f"出口连接测试失败 | 本机诊断结果: {diag[1]}"}
             
-        return {"ok": False, "error": "出口连接测试失败 (ip.sb 和 api.ipify.org 均无法连通，可能是节点已失效或 VPS 防火墙限制了 UDP/TCP 出站端口)"}
+        return {"ok": False, "kind": "egress", "error": "出口连接测试失败 (ip.sb 和 api.ipify.org 均无法连通，可能是节点已失效或 VPS 防火墙限制了 UDP/TCP 出站端口)"}
     except Exception as e:
-        return {"ok": False, "error": f"出口连接测试异常: {e}"}
+        return {"ok": False, "kind": "unknown", "error": f"出口连接测试异常: {e}"}
+
+def _schedule_reconnect_retry(reason: str) -> None:
+    global reconnect_failures, next_reconnect_at
+    reconnect_failures += 1
+    delay = RECONNECT_BACKOFF_STEPS[min(reconnect_failures - 1, len(RECONNECT_BACKOFF_STEPS) - 1)]
+    next_reconnect_at = time.time() + delay
+    msg = f"自动恢复未成功（{reason}），{delay} 秒后重试（连续第 {reconnect_failures} 轮）"
+    print(f"[看门狗] {msg}", flush=True)
+    log_to_json("WARNING", "VPN", msg)
+    set_state(last_check_message=msg, next_reconnect_at=next_reconnect_at,
+              reconnect_failures=reconnect_failures)
+
+def connection_watchdog() -> None:
+    """断线看门狗：只要自动连接开启且当前没连上，就保证有下一次重试。
+    重试间隔 60→120→300 秒封顶（最多等 5 分钟）。"""
+    global reconnect_failures, next_reconnect_at, emergency_refresh_requested
+    time.sleep(45)
+    while True:
+        try:
+            ui_cfg = load_ui_config()
+            if not ui_cfg.get("connection_enabled", True):
+                reconnect_failures = 0
+                next_reconnect_at = 0.0
+            elif connection_in_progress or inventory_in_progress:
+                pass  # 正在连接/维护，等它结束；维护结束本身会尝试恢复
+            elif active_openvpn_running() and active_openvpn_node_id:
+                pass  # 已连接，健康问题由代理守护线程处理
+            elif time.time() < next_reconnect_at:
+                pass  # 退避等待中
+            else:
+                if ui_cfg.get("routing_mode") == "fixed_ip":
+                    target_id = str(ui_cfg.get("fixed_node_id") or "").strip()
+                    nodes = read_json(NODES_FILE, [])
+                    if target_id and any(n.get("id") == target_id for n in nodes):
+                        try:
+                            result = connect_node(target_id)
+                            if result.startswith("BUSY"):
+                                next_reconnect_at = time.time() + 30
+                            elif check_proxy_health().get("ok"):
+                                reconnect_failures = 0
+                                next_reconnect_at = 0.0
+                            else:
+                                _schedule_reconnect_retry("固定节点出口未确认")
+                        except Exception as exc:
+                            _schedule_reconnect_retry(f"固定节点重连失败: {exc}")
+                    else:
+                        emergency_refresh_requested = True
+                        _schedule_reconnect_retry("固定节点不在列表中，已请求补抓")
+                else:
+                    status = auto_switch_node()
+                    if status == "connected":
+                        if check_proxy_health().get("ok"):
+                            reconnect_failures = 0
+                            next_reconnect_at = 0.0
+                        else:
+                            _schedule_reconnect_retry("新节点出口未确认")
+                    elif status == "busy":
+                        next_reconnect_at = time.time() + 30
+                    elif status in ("disabled", "fixed_mode"):
+                        pass
+                    else:
+                        _schedule_reconnect_retry(status)
+        except Exception as exc:
+            print(f"[看门狗] 异常: {exc}", flush=True)
+            try:
+                _schedule_reconnect_retry(f"看门狗异常: {exc}")
+            except Exception:
+                pass
+        time.sleep(30)
+
 
 def background_proxy_checker() -> None:
     global last_checker_heartbeat, is_connecting, proxy_health_failures
+    global reconnect_failures, next_reconnect_at
     time.sleep(30)
     last_proxy_log_signature: tuple[str, str] | None = None
     while True:
         last_checker_heartbeat = time.time()
         try:
-            if is_connecting:
+            if connection_in_progress:
                 time.sleep(5)
                 continue
 
+            generation_before = active_connection_generation
             res = check_proxy_health()
+            if generation_before != active_connection_generation:
+                time.sleep(30)
+                continue  # 探测期间连接已变化，丢弃旧结果
             if res["ok"]:
                 proxy_health_failures = 0
+                reconnect_failures = 0
+                next_reconnect_at = 0.0
                 proxy_ip = str(res.get("ip") or "-")
                 proxy_latency_ms = parse_int(res.get("latency_ms"))
                 log_signature = ("ok", proxy_ip)
@@ -6702,8 +6926,13 @@ def background_proxy_checker() -> None:
                     proxy_error=error_msg
                 )
 
-                # If we intended to have an active VPN node but proxy failed, trigger auto-switch
-                if active_openvpn_node_id and proxy_health_failures >= PROXY_HEALTH_FAILURE_THRESHOLD:
+                # 本地代理本身故障时换节点没用：不拉黑、不切换，只记录
+                if res.get("kind") == "local_proxy":
+                    proxy_health_failures = max(0, proxy_health_failures - 1)
+                    set_state(last_check_message=f"本地代理故障，未切换节点: {error_msg}")
+                elif time.time() < next_reconnect_at:
+                    pass  # 退避等待中，所有自动重连入口统一遵守
+                elif active_openvpn_node_id and proxy_health_failures >= PROXY_HEALTH_FAILURE_THRESHOLD:
                     ui_cfg = load_ui_config()
                     routing_mode = ui_cfg.get("routing_mode", "auto")
                     if routing_mode != "fixed_ip":
@@ -6714,7 +6943,8 @@ def background_proxy_checker() -> None:
                                 mark_blacklisted(active_node, f"代理连通性检测失败: {error_msg}")
                                 active_node["probe_status"] = "unavailable"
                                 write_json(NODES_FILE, nodes)
-                        auto_switch_node()
+                        if auto_switch_node() not in ("connected", "disabled", "fixed_mode", "busy"):
+                            _schedule_reconnect_retry("自动切换未成功")
                     else:
                         print(f"[代理守护线程] 固定 IP 模式下代理不可用，正在尝试重启连接同一节点: {active_openvpn_node_id}", flush=True)
                         is_connecting = False
@@ -6943,8 +7173,8 @@ class Handler(BaseHTTPRequestHandler):
             if ovpn_ok:
                 ovpn_details = f"已连接节点: {active_openvpn_node_id}"
                 if sys.platform.startswith("linux"):
-                    if not Path("/sys/class/net/tun0").exists():
-                        ovpn_err = "[警告] 虚拟网卡 (tun0) 未启用，可能存在策略路由配置问题。"
+                    if not Path(f"/sys/class/net/{active_openvpn_interface}").exists():
+                        ovpn_err = f"[警告] 虚拟网卡 ({active_openvpn_interface}) 未启用，可能存在策略路由配置问题。"
             else:
                 if active_openvpn_node_id:
                     ovpn_err = "连接已中断或 OpenVPN 核心程序异常退出。"
@@ -7243,7 +7473,7 @@ class Handler(BaseHTTPRequestHandler):
                 routing_mode = str(payload.get("routing_mode") or "auto").strip()
                 force_country = str(payload.get("force_country") or "").strip()
                 routing_ip_type = str(payload.get("routing_ip_type") or "all").strip()
-                routing_protocol = normalize_routing_protocols(payload.get("routing_protocol", ["udp"]))
+                routing_protocol = normalize_routing_protocols(payload.get("routing_protocol", ["tcp", "udp"]))
                 
                 if routing_mode not in ("auto", "fixed_ip", "fixed_region"):
                     self.send_json({"ok": False, "error": "无效的路由配置模式"}, HTTPStatus.BAD_REQUEST)
@@ -7380,15 +7610,40 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
 class Tee:
+    """主日志带大小轮转：单文件 LOG_MAX_BYTES，保留 LOG_BACKUP_COUNT 份历史。"""
     def __init__(self, file_path: str):
-        Path(file_path).parent.mkdir(exist_ok=True, parents=True)
-        self.file = open(file_path, "a", encoding="utf-8")
+        self.path = Path(file_path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.file = open(self.path, "a", encoding="utf-8")
         self.stdout = sys.stdout
+        self._lock = threading.Lock()
+        try:
+            self._bytes = self.path.stat().st_size
+        except OSError:
+            self._bytes = 0
 
-    def write(self, data: str) -> None:
+    def _rotate(self) -> None:
+        try:
+            self.file.close()
+            for i in range(LOG_BACKUP_COUNT, 0, -1):
+                src = self.path.with_name(f"{self.path.name}.{i - 1}") if i > 1 else self.path
+                dst = self.path.with_name(f"{self.path.name}.{i}")
+                if src.exists():
+                    src.replace(dst)
+        except OSError:
+            pass
+        self.file = open(self.path, "a", encoding="utf-8")
+        self._bytes = 0
+
+    def write(self, data: str) -> int:
         self.stdout.write(data)
-        self.file.write(data)
-        self.file.flush()
+        with self._lock:
+            self.file.write(data)
+            self.file.flush()
+            self._bytes += len(data.encode("utf-8", errors="ignore"))
+            if LOG_MAX_BYTES > 0 and self._bytes >= LOG_MAX_BYTES:
+                self._rotate()
+        return len(data)
 
     def flush(self) -> None:
         self.stdout.flush()
@@ -7472,6 +7727,7 @@ def main() -> None:
 
     threading.Thread(target=collector_loop, daemon=True).start()
     threading.Thread(target=background_proxy_checker, daemon=True).start()
+    threading.Thread(target=connection_watchdog, daemon=True).start()
     threading.Thread(target=active_node_pinger, daemon=True).start()
     
     ui_cfg = load_ui_config()

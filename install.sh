@@ -903,6 +903,52 @@ def uninstall_service():
         remove_path("/usr/bin/ml")
         remove_path("/etc/default/aimilivpn")
         remove_path("/etc/sysctl.d/99-aimilivpn.conf")
+        # 恢复安装前 rp_filter 原值
+        try:
+            baseline = {}
+            with open("/etc/aimilivpn-network-baseline", encoding="utf-8") as f:
+                for line in f:
+                    if "=" in line:
+                        k, v = line.strip().split("=", 1)
+                        baseline[k] = v
+            restored = True
+            for name in ("all", "default"):
+                if name not in baseline:
+                    continue
+                try:
+                    current = open(f"/proc/sys/net/ipv4/conf/{name}/rp_filter").read().strip()
+                except Exception:
+                    current = ""
+                if current == "2" and baseline[name] != "2":
+                    r = subprocess.run(["sysctl", "-w", f"net.ipv4.conf.{name}.rp_filter={baseline[name]}"],
+                                       check=False, capture_output=True)
+                    if r.returncode != 0:
+                        restored = False
+            if restored:
+                remove_path("/etc/aimilivpn-network-baseline")
+        except Exception:
+            pass
+        # 清理本程序追加的带标记 DNS 行
+        try:
+            with open("/etc/resolv.conf", encoding="utf-8") as f:
+                lines = f.readlines()
+            out, i = [], 0
+            while i < len(lines):
+                if "aimilivpn-dns-fallback" in lines[i]:
+                    i += 1
+                    for expected in ("nameserver 1.1.1.1", "nameserver 8.8.8.8"):
+                        if i < len(lines) and lines[i].strip() == expected:
+                            i += 1
+                        else:
+                            break
+                    continue
+                out.append(lines[i])
+                i += 1
+            if out != lines:
+                with open("/etc/resolv.conf", "w", encoding="utf-8") as f:
+                    f.writelines(out)
+        except Exception:
+            pass
         remove_path("/run/aimilivpn.pid")
         if os.path.exists("/etc/sysctl.conf"):
             try:
@@ -1411,6 +1457,14 @@ with open('$AUTH_FILE', 'w', encoding='utf-8') as f:
 fi
 
 # 8. Start service
+# 8.4 保存 rp_filter 原值基线（只保存第一次，卸载时恢复）
+if [ ! -f /etc/aimilivpn-network-baseline ]; then
+    {
+        echo "all=$(cat /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || echo 1)"
+        echo "default=$(cat /proc/sys/net/ipv4/conf/default/rp_filter 2>/dev/null || echo 1)"
+    } > /etc/aimilivpn-network-baseline 2>/dev/null || true
+fi
+
 # 8.5 Optimize network parameters (rp_filter for policy routing)
 echo -e "\n正在优化网络参数 (配置反向路径过滤 rp_filter=2 以支持策略路由)..."
 if [ -d "/etc/sysctl.d" ]; then

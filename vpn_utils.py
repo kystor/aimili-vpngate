@@ -265,52 +265,59 @@ def ping_latency_ms(host: str, port: int, fallback_ping: int = 0) -> int:
         return fallback_ping
     return 0
 
+def _dns_query_ok(server: str, af: int, timeout: float = 2.0) -> bool:
+    """发一个真实 DNS 查询并校验响应，而不是只看 UDP connect 是否成功。"""
+    import os as _os
+    tx_id = _os.urandom(2)
+    packet = tx_id + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" \
+        + b"\x03www\x07vpngate\x03net\x00\x00\x01\x00\x01"
+    sock = socket.socket(af, socket.SOCK_DGRAM)
+    try:
+        sock.settimeout(timeout)
+        sock.sendto(packet, (server, 53))
+        resp, _ = sock.recvfrom(2048)
+        return len(resp) >= 12 and resp[:2] == tx_id and (resp[3] & 0x0F) == 0
+    except Exception:
+        return False
+    finally:
+        sock.close()
+
 def check_and_fix_dns() -> None:
     """
-    Checks if DNS resolution is broken.
-    If names fail but direct IP connections work, appends public DNS nameservers to /etc/resolv.conf.
-    Supports both IPv4 and IPv6 network environments.
+    DNS 诊断。默认只诊断不修改整机 /etc/resolv.conf；
+    只有显式设置 AIMILI_ALLOW_DNS_FIX=1 且真实 DNS 查询验证通过时，
+    才追加带标记的公共 DNS，卸载时按标记清理。
     """
+    import os as _os
     try:
         socket.getaddrinfo("www.vpngate.net", 443)
         return
     except (socket.gaierror, OSError):
         pass
 
-    network_ok = False
-    # Test IPv4 DNS servers first, then IPv6
-    dns_targets = [
-        ("8.8.8.8", 53, socket.AF_INET),
-        ("1.1.1.1", 53, socket.AF_INET),
-        ("2001:4860:4860::8888", 53, socket.AF_INET6),
-        ("2606:4700:4700::1111", 53, socket.AF_INET6),
-    ]
-    for ip, port, af in dns_targets:
-        s = socket.socket(af, socket.SOCK_DGRAM)
-        try:
-            s.settimeout(2)
-            s.connect((ip, port))
-            network_ok = True
-            break
-        except Exception:
-            pass
-        finally:
-            try:
-                s.close()
-            except Exception:
-                pass
+    if _os.environ.get("AIMILI_ALLOW_DNS_FIX", "0").strip() != "1":
+        print("[dns_heal] 域名解析失败；默认不修改 /etc/resolv.conf"
+              "（如需自动修复请设置 AIMILI_ALLOW_DNS_FIX=1）", flush=True)
+        return
 
+    network_ok = any(
+        _dns_query_ok(ip, af)
+        for ip, af in [("8.8.8.8", socket.AF_INET), ("1.1.1.1", socket.AF_INET),
+                       ("2001:4860:4860::8888", socket.AF_INET6),
+                       ("2606:4700:4700::1111", socket.AF_INET6)]
+    )
     if not network_ok:
+        print("[dns_heal] 公共 DNS 真实查询也失败，不修改 /etc/resolv.conf", flush=True)
         return
 
     resolv_file = Path("/etc/resolv.conf")
     if resolv_file.exists():
         try:
             content = resolv_file.read_text(encoding="utf-8", errors="replace")
-            if "nameserver 1.1.1.1" not in content and "nameserver 8.8.8.8" not in content:
-                print("[dns_heal] Resolving names failed, but IP network is OK. Appending public DNS to /etc/resolv.conf...", flush=True)
+            if "aimilivpn-dns-fallback" not in content:
+                print("[dns_heal] 追加带标记的公共 DNS 到 /etc/resolv.conf...", flush=True)
                 with open("/etc/resolv.conf", "a", encoding="utf-8") as f:
-                    f.write("\nnameserver 1.1.1.1\nnameserver 8.8.8.8\n")
+                    f.write("\n# aimilivpn-dns-fallback\nnameserver 1.1.1.1\nnameserver 8.8.8.8\n")
         except Exception as e:
             print(f"[dns_heal] Failed to write DNS fallback: {e}", flush=True)
 

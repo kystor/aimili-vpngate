@@ -10,7 +10,10 @@ import os          # [新增] 引入 os 库，用于处理文件路径
 from pathlib import Path # [新增] 引入 Path，用于安全获取当前文件所在目录
 from typing import Any
 
-TUN_DEVICE = "tun0"
+TUN_DEVICE = os.environ.get("AIMILI_TUN_DEVICE", "tun0")
+MAX_PROXY_CONNECTIONS = int(os.environ.get("MAX_PROXY_CONNECTIONS", "96"))
+PROXY_IDLE_TIMEOUT_SECONDS = int(os.environ.get("PROXY_IDLE_TIMEOUT_SECONDS", "300"))
+_connection_semaphore = threading.BoundedSemaphore(max(1, MAX_PROXY_CONNECTIONS))
 _tun_missing_log_lock = threading.Lock()
 _tun_missing_last_log_at = 0.0
 _throttled_log_lock = threading.Lock()
@@ -123,7 +126,7 @@ def resolve_dns_over_tun0(host: str, dns_server: str = "8.8.8.8", timeout: float
     try:
         sock.settimeout(timeout)
         try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"tun0")
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, TUN_DEVICE.encode())
         except OSError as e:
             if "operation not permitted" in str(e).lower() or e.errno == 1:
                 print("[DNS 绑定失败] [错误代码 3006] DNS 解析绑定 tun0 权限不足，请确保程序以 root 权限运行！", flush=True)
@@ -206,15 +209,15 @@ def create_connection(address: tuple[str, int], timeout: float = 20) -> socket.s
         try:
             sock = socket.socket(af, socktype, proto)
             sock.settimeout(timeout)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"tun0")
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, TUN_DEVICE.encode())
             sock.connect(sa)
             return sock
         except OSError as e:
             err = e
             if "operation not permitted" in str(e).lower() or e.errno == 1:
-                err = OSError(f"[错误代码 3006] [ERR_PROXY_BIND_TUN_PERM_DENIED] 绑定虚拟网卡 tun0 失败，权限不足！必须以 root 权限运行。")
+                err = OSError(f"[错误代码 3006] [ERR_PROXY_BIND_TUN_PERM_DENIED] 绑定虚拟网卡 {TUN_DEVICE} 失败，权限不足！必须以 root 权限运行。")
             elif "no such device" in str(e).lower() or e.errno == 19:
-                err = OSError(f"[错误代码 3004] [ERR_ROUTE_DEV_NOT_FOUND] 绑定虚拟网卡 tun0 失败，找不到设备！")
+                err = OSError(f"[错误代码 3004] [ERR_ROUTE_DEV_NOT_FOUND] 绑定虚拟网卡 {TUN_DEVICE} 失败，找不到设备！")
             if sock is not None:
                 sock.close()
     if err is not None:
@@ -223,18 +226,29 @@ def create_connection(address: tuple[str, int], timeout: float = 20) -> socket.s
         raise OSError("getaddrinfo returns empty list")
 
 def relay(left: socket.socket, right: socket.socket) -> None:
-    """双向转发 TCP 数据流"""
+    """双向转发 TCP 数据流，空闲超过 PROXY_IDLE_TIMEOUT_SECONDS 自动回收。"""
+    left.settimeout(30)
+    right.settimeout(30)
     sockets = [left, right]
+    last_activity = time.time()
     while True:
-        readable, _, errored = select.select(sockets, [], sockets, 120)
+        readable, _, errored = select.select(sockets, [], sockets, 30)
         if errored:
             return
+        if not readable:
+            if time.time() - last_activity >= PROXY_IDLE_TIMEOUT_SECONDS:
+                return
+            continue
         for source in readable:
             target = right if source is left else left
-            data = source.recv(65536)
-            if not data:
+            try:
+                data = source.recv(65536)
+                if not data:
+                    return
+                target.sendall(data)
+            except OSError:
                 return
-            target.sendall(data)
+            last_activity = time.time()
 
 def socks5_udp_relay(tcp_client: socket.socket) -> None:
     """
@@ -249,15 +263,15 @@ def socks5_udp_relay(tcp_client: socket.socket) -> None:
         local_ip = tcp_client.getsockname()[0]
         af = socket.AF_INET6 if ":" in local_ip else socket.AF_INET
         try:
-            print(f"[SOCKS5 UDP] 客户端 {tcp_client.getpeername()} 发起 UDP ASSOCIATE", flush=True)
+            throttled_print("udp_associate", f"[SOCKS5 UDP] 客户端 {tcp_client.getpeername()} 发起 UDP ASSOCIATE", 60)
         except OSError:
-            print("[SOCKS5 UDP] 收到 UDP ASSOCIATE 请求", flush=True)
+            throttled_print("udp_associate", "[SOCKS5 UDP] 收到 UDP ASSOCIATE 请求", 60)
         
         # 1. 创建本地 UDP 服务端监听客户端的 UDP 发包
         udp_server = socket.socket(af, socket.SOCK_DGRAM)
         udp_server.bind((local_ip, 0))
         bound_ip, bound_port = udp_server.getsockname()
-        print(f"[SOCKS5 UDP] 已分配本地 UDP 中继端口 {bound_ip}:{bound_port}", flush=True)
+        throttled_print("udp_port", f"[SOCKS5 UDP] 已分配本地 UDP 中继端口 {bound_ip}:{bound_port}", 60)
         
         # 2. 将分配好的 IP 和 端口通过 TCP 应答告诉客户端
         # 【优化】修复 NAT 公网穿透。不返回绑定的内网 IP，而是返回 0.0.0.0
@@ -273,19 +287,25 @@ def socks5_udp_relay(tcp_client: socket.socket) -> None:
         # 3. 创建负责跟外网目标通信的“出站 UDP”套接字
         outbound_udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            outbound_udp.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"tun0")
+            outbound_udp.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, TUN_DEVICE.encode())
         except OSError as e:
             print(f"[UDP绑定警告] 绑定 tun0 失败，流量可能未走 VPN: {e}", flush=True)
             pass
             
         sockets = [tcp_client, udp_server, outbound_udp]
         client_addr = None
+        last_activity = time.time()
         
         # 4. 进入 I/O 多路复用循环
         while True:
-            readable, _, errored = select.select(sockets, [], sockets, 120)
+            readable, _, errored = select.select(sockets, [], sockets, 30)
             if errored:
                 break
+            if not readable:
+                if time.time() - last_activity >= PROXY_IDLE_TIMEOUT_SECONDS:
+                    break
+                continue
+            last_activity = time.time()
                 
             if tcp_client in readable:
                 data = tcp_client.recv(256)
@@ -350,7 +370,7 @@ def socks5_udp_relay(tcp_client: socket.socket) -> None:
                     pass
                     
     except Exception as e:
-        print(f"[UDP代理异常] 会话终止: {e}", flush=True)
+        throttled_print("udp_error", f"[UDP代理异常] 会话终止: {e}", 60)
     finally:
         if udp_server:
             try: udp_server.close()
@@ -580,7 +600,28 @@ def start_proxy_server(host: str, port: int) -> None:
     while True:
         try:
             client, address = server.accept()
-            threading.Thread(target=proxy_client, args=(client, address), daemon=True).start()
+            if not _connection_semaphore.acquire(blocking=False):
+                throttled_print("proxy_full",
+                                f"[代理限流] 活动连接已达上限 {MAX_PROXY_CONNECTIONS}，拒绝 {address}", 60)
+                try:
+                    client.close()
+                except OSError:
+                    pass
+                continue
+            def _run(c=client, a=address):
+                try:
+                    proxy_client(c, a)
+                finally:
+                    _connection_semaphore.release()
+            try:
+                threading.Thread(target=_run, daemon=True).start()
+            except Exception:
+                _connection_semaphore.release()
+                try:
+                    client.close()
+                except OSError:
+                    pass
+                raise
         except Exception as e:
             print(f"[ERROR] Proxy accept failed: {e}", flush=True)
             time.sleep(0.5)
