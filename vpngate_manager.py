@@ -5881,10 +5881,15 @@ INDEX_HTML = r"""<!doctype html>
     .guide-dots { display: flex; gap: 6px; margin: 14px 0; }
     .guide-dots i { width: 22px; height: 4px; border-radius: 2px; background: #2c3a63; }
     .guide-dots i.on { background: #2bd98a; }
-    .guide-btns { display: flex; gap: 12px; }
-    .guide-btns button { flex: 1; height: 48px; border-radius: 11px; font-size: 15px; font-weight: 600; cursor: pointer; }
-    .guide-skip { background: transparent; border: 1px solid #2c3a63; color: #aeb9d2; }
+    .guide-btns { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 12px; }
+    .guide-btns button { box-sizing: border-box; width: 100%; min-width: 0; height: 48px;
+      padding: 0 4px; border-radius: 11px; font-size: 15px; font-weight: 600;
+      white-space: nowrap; cursor: pointer; }
+    .guide-btns.guide-btns-three { gap: 8px; }
+    .guide-btns.guide-btns-three button { font-size: clamp(12px, 3.8vw, 14px); padding: 0 2px; }
+    .guide-skip, .guide-prev { background: transparent; border: 1px solid #2c3a63; color: #aeb9d2; }
     .guide-next { background: linear-gradient(135deg, #2bd98a, #12b76a); border: none; color: #04150c; }
+    .guide-replay-hint { margin-top: 12px; font-size: 12px; line-height: 1.5; color: var(--text-secondary); text-align: center; }
     .active-card-country { font-size: 14px; font-weight: 600; color: #a5b4fc; }
     @media (min-width: 769px) {
       .active-card-country, .active-card-latency { display: none; }
@@ -9585,17 +9590,32 @@ function showGuideStep() {
     tip.style.margin = "0";
 
     const dots = GUIDE_STEPS.map((_, i) => `<i class="${i === guideIndex ? "on" : ""}"></i>`).join("");
+    const hasPrev = guideIndex > 0;
     const last = guideIndex === GUIDE_STEPS.length - 1;
+
     tip.innerHTML = `<div class="guide-step">新手引导 · ${guideIndex + 1} / ${GUIDE_STEPS.length}</div>
       <h3>${step.title}</h3><p>${step.text}</p>
       <div class="guide-dots">${dots}</div>
-      <div class="guide-btns"><button class="guide-skip">跳过</button>
-      <button class="guide-next">${last ? "完成" : "下一步"}</button></div>`;
+      <div class="guide-btns${hasPrev ? " guide-btns-three" : ""}">
+        <button type="button" class="guide-skip">跳过</button>
+        ${hasPrev ? '<button type="button" class="guide-prev">上一步</button>' : ""}
+        <button type="button" class="guide-next">${last ? "完成" : "下一步"}</button>
+      </div>
+      ${last ? '<div class="guide-replay-hint">之后想重看教程：管理员菜单 → 新手引导</div>' : ""}`;
     document.body.appendChild(tip);
 
     tip.querySelector(".guide-skip").onclick = () => {
       if (version === guideVersion) endGuide(true);
     };
+
+    if (hasPrev) {
+      tip.querySelector(".guide-prev").onclick = () => {
+        if (version !== guideVersion || guideIndex <= 0) return;
+        guideIndex--;
+        showGuideStep();
+      };
+    }
+
     tip.querySelector(".guide-next").onclick = () => {
       if (version !== guideVersion) return;
       if (last) endGuide(true);
