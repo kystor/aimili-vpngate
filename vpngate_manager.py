@@ -136,7 +136,7 @@ lock = threading.RLock()
 active_sessions: dict[str, float] = {}
 active_openvpn_process: subprocess.Popen[str] | None = None
 active_openvpn_node_id = ""
-is_connecting = True
+is_connecting = False
 proxy_health_failures = 0
 last_active_ping_time = 0.0
 last_active_latency = 0
@@ -467,18 +467,209 @@ def read_recent_logs(logs_dir: Path, hours: int = 24) -> list[dict[str, Any]]:
     result = sorted(entries, key=lambda item: item.get("timestamp", ""))
     return result
 
+SSE_MAX_CLIENTS = 8
+SSE_QUEUE_SIZE = 8
+SSE_HEARTBEAT_SECONDS = 25
+SSE_BROADCAST_INTERVAL = 0.1
+SSE_WRITE_TIMEOUT = 10
+
+# 严格白名单，不允许直接推送 get_state() 的完整结果。
+SSE_STATE_FIELDS = (
+    "is_connecting",
+    "inventory_in_progress",
+    "active_openvpn_node_id",
+    "active_node_latency",
+    "last_check_message",
+    "next_reconnect_at",
+    "reconnect_failures",
+)
+
+# set_state 的读、修改、写操作串行化。
+_state_write_lock = threading.RLock()
+
+# SSE 订阅者注册表。
+_sse_clients_lock = threading.Lock()
+_sse_clients: set[queue.Queue[bytes]] = set()
+
+# 广播线程协调，不在 set_state 所在线程执行网络写入。
+_sse_dirty = threading.Event()
+_sse_start_lock = threading.Lock()
+_sse_worker_started = False
+
+# 保留短暂的连接中状态，避免快速连接在 100ms 合并窗口内
+# 从 false -> true -> false 后完全丢失 true。
+_sse_transition_lock = threading.Lock()
+_sse_pending_connecting = False
+
+
+def get_sse_state() -> dict[str, Any]:
+    """只返回允许推送给管理页面的状态字段。"""
+    with _state_write_lock:
+        state = get_state()
+        return {
+            key: state.get(key)
+            for key in SSE_STATE_FIELDS
+        }
+
+
+def _encode_sse_state(state: dict[str, Any]) -> bytes:
+    payload = json.dumps(
+        state,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return f"event: state\ndata: {payload}\n\n".encode("utf-8")
+
+
+def _register_sse_client():
+    client_queue: queue.Queue[bytes] = queue.Queue(
+        maxsize=SSE_QUEUE_SIZE
+    )
+
+    with _sse_clients_lock:
+        if len(_sse_clients) >= SSE_MAX_CLIENTS:
+            return None
+        _sse_clients.add(client_queue)
+
+    return client_queue
+
+
+def _unregister_sse_client(client_queue: queue.Queue[bytes]) -> None:
+    with _sse_clients_lock:
+        _sse_clients.discard(client_queue)
+
+
+def _broadcast_sse_packet(packet: bytes) -> None:
+    """只做非阻塞入队，不执行 socket 写操作。"""
+    with _sse_clients_lock:
+        clients = tuple(_sse_clients)
+
+    for client_queue in clients:
+        try:
+            client_queue.put_nowait(packet)
+        except queue.Full:
+            # 慢客户端：丢弃最旧状态，尽量保留最新状态。
+            try:
+                client_queue.get_nowait()
+            except queue.Empty:
+                pass
+
+            try:
+                client_queue.put_nowait(packet)
+            except queue.Full:
+                pass
+
+
+def notify_state_changed() -> None:
+    """轻量通知。可在 set_state 或直接修改全局状态后调用。"""
+    global _sse_pending_connecting
+
+    if is_connecting:
+        with _sse_transition_lock:
+            _sse_pending_connecting = True
+
+    _sse_dirty.set()
+
+
+def _sse_broadcast_worker() -> None:
+    global _sse_pending_connecting
+
+    last_packet = None
+    next_allowed_at = 0.0
+
+    while True:
+        _sse_dirty.wait()
+
+        # 限制广播频率，空闲后的第一次变化立即发送。
+        delay = next_allowed_at - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+
+        # 必须在读取快照之前清除，避免丢掉读取期间的新通知。
+        _sse_dirty.clear()
+
+        with _sse_transition_lock:
+            saw_connecting = _sse_pending_connecting
+            _sse_pending_connecting = False
+
+        with _sse_clients_lock:
+            has_clients = bool(_sse_clients)
+
+        if not has_clients:
+            last_packet = None
+            continue
+
+        try:
+            snapshot = get_sse_state()
+            packet = _encode_sse_state(snapshot)
+
+            # 极快完成的任务也要让前端观察到一次连接中边沿。
+            # 只补连接中标志，不伪造成功或失败结果。
+            if saw_connecting and not snapshot.get("is_connecting"):
+                starting = dict(snapshot)
+                starting["is_connecting"] = True
+                starting["active_node_latency"] = "正在连接..."
+                starting["last_check_message"] = "正在建立 VPN 连接..."
+                starting_packet = _encode_sse_state(starting)
+                if starting_packet != last_packet:
+                    _broadcast_sse_packet(starting_packet)
+                    last_packet = starting_packet
+
+            # 白名单字段完全没有变化时不重复推送。
+            if packet != last_packet:
+                _broadcast_sse_packet(packet)
+                last_packet = packet
+
+        except Exception:
+            # 广播异常不能导致后台广播线程永久退出。
+            log_to_json("ERROR", "SSE", "SSE 状态广播失败")
+
+        next_allowed_at = time.monotonic() + SSE_BROADCAST_INTERVAL
+
+
+def start_sse_broadcaster() -> None:
+    global _sse_worker_started
+
+    with _sse_start_lock:
+        if _sse_worker_started:
+            return
+
+        worker = threading.Thread(
+            target=_sse_broadcast_worker,
+            name="sse-broadcaster",
+            daemon=True,
+        )
+        worker.start()
+        _sse_worker_started = True
+
+def set_inventory_in_progress(value: bool) -> None:
+    global inventory_in_progress
+
+    value = bool(value)
+    if inventory_in_progress == value:
+        return
+
+    inventory_in_progress = value
+    notify_state_changed()
+
 def set_state(**updates: Any) -> None:
-    state = get_state()
-    state.update(updates)
-    write_json(STATE_FILE, state)
+    with _state_write_lock:
+        state = get_state()
+        state.update(updates)
+        write_json(STATE_FILE, state)
+
+    # 必须放在写入成功之后、锁外执行。
+    notify_state_changed()
 
 
 
 def get_state() -> dict[str, Any]:
-    global active_openvpn_node_id, is_connecting
+    global active_openvpn_node_id, is_connecting, inventory_in_progress
     state = read_json(STATE_FILE, {})
     state["active_openvpn_node_id"] = active_openvpn_node_id
-    state["is_connecting"] = is_connecting
+    state["is_connecting"] = bool(is_connecting)
+    state["inventory_in_progress"] = bool(inventory_in_progress)
     state["next_reconnect_at"] = next_reconnect_at
     state["reconnect_failures"] = reconnect_failures
     state["active_openvpn_interface"] = active_openvpn_interface
@@ -1187,7 +1378,6 @@ def merge_latest_nodes(candidates: list[dict[str, Any]], old_nodes: list[dict[st
     return sort_all_nodes(merged_nodes)[:MAX_CACHED_NODES]
 
 def recover_connection_if_needed(final_nodes: list[dict[str, Any]], ui_cfg: dict[str, Any]) -> None:
-    global is_connecting
     if not ui_cfg.get("connection_enabled", True) or active_openvpn_running():
         return
 
@@ -1205,13 +1395,7 @@ def recover_connection_if_needed(final_nodes: list[dict[str, Any]], ui_cfg: dict
             return
         action = auto_switch_node
 
-    with lock:
-        is_connecting = False
-    try:
-        action()
-    finally:
-        with lock:
-            is_connecting = True
+    action()
 
 def fetch_api_text_via_proxy(url: str, ptype: str, phost: str, pport: int, use_ssl_verify: bool = True) -> str:
     import socket
@@ -2359,7 +2543,7 @@ def start_system_update() -> tuple[bool, str]:
     return True, "已在后台启动系统更新，更新期间服务可能自动重启"
 
 def auto_switch_node(attempt: int = 0) -> str:
-    global is_connecting, emergency_refresh_requested
+    global emergency_refresh_requested
     if attempt >= 3:
         print("[自动切换] 连续切换失败 3 次，停止本轮自动切换，等待看门狗安排下一轮", flush=True)
         return "retry_later"
@@ -2396,8 +2580,6 @@ def auto_switch_node(attempt: int = 0) -> str:
     msg = f"准备自动切换到节点 {next_node['id']}"
     print(f"[自动切换] {msg}", flush=True)
     log_to_json("INFO", "VPN", msg)
-    with lock:
-        is_connecting = False
     try:
         result = connect_node(str(next_node["id"]))
         if result.startswith("BUSY"):
@@ -2560,6 +2742,7 @@ def connect_node(node_id: str, *, _reserved: bool = False) -> str:
         with lock:
             is_connecting = False
             connection_in_progress = False
+        notify_state_changed()
 
 def _connect_node_worker(node_id: str) -> None:
     """后台执行连接任务，任务锁仍由 connect_node 的 finally 释放。"""
@@ -2586,6 +2769,7 @@ def start_connect_task(node_id: str) -> bool:
 
         connection_in_progress = True
         is_connecting = True
+    notify_state_changed()
 
     try:
         # 避免在持有 lock 时调用可能再次获取 lock 的 set_state。
@@ -2605,19 +2789,18 @@ def start_connect_task(node_id: str) -> bool:
         with lock:
             connection_in_progress = False
             is_connecting = False
+        notify_state_changed()
 
         set_state(last_check_message=f"启动连接任务失败: {exc}")
         raise
 
 def run_node_inventory_job(*, force: bool, disconnect_active: bool, full_refresh: bool) -> str:
-    global is_connecting, inventory_in_progress
+    global inventory_in_progress
     ensure_dirs()
     if not maintain_job_lock.acquire(blocking=False):
         return "节点维护已在进行中"
 
-    with lock:
-        is_connecting = True
-        inventory_in_progress = True
+    set_inventory_in_progress(True)
 
     heavy_task_acquired = False
     try:
@@ -2626,7 +2809,7 @@ def run_node_inventory_job(*, force: bool, disconnect_active: bool, full_refresh
         if force and disconnect_active:
             stop_active_openvpn()
 
-        set_state(is_connecting=True, last_check_message="正在抓取最新节点列表")
+        set_state(last_check_message="正在抓取最新节点列表")
         try:
             candidates = fetch_candidates()
         except Exception as exc:
@@ -2645,8 +2828,7 @@ def run_node_inventory_job(*, force: bool, disconnect_active: bool, full_refresh
                     last_check_message=message,
                     auto_refresh_completed_at=failed_at,
                     auto_refresh_cooldown_until=cooldown_until,
-                    is_connecting=False,
-                )
+                    )
                 return message
             set_state(last_fetch_at=failed_at, last_fetch_status="error", last_fetch_message=str(exc))
             return f"抓取节点失败: {exc}"
@@ -2671,7 +2853,7 @@ def run_node_inventory_job(*, force: bool, disconnect_active: bool, full_refresh
                     break
                 batch_ids = pending_ids[:MAX_BATCH_TEST_REQUEST_SIZE]
                 pending_ids = pending_ids[MAX_BATCH_TEST_REQUEST_SIZE:]
-                set_state(is_connecting=True, last_check_message=f"正在检测 {len(batch_ids)} 个节点")
+                set_state(last_check_message=f"正在检测 {len(batch_ids)} 个节点")
                 run_node_test_batches(batch_ids, len(batch_ids))
         else:
             to_test = select_node_ids_for_testing(
@@ -2681,7 +2863,7 @@ def run_node_inventory_job(*, force: bool, disconnect_active: bool, full_refresh
                 probe_statuses={"not_checked", "unavailable", "error", ""},
             )
             if to_test:
-                set_state(is_connecting=True, last_check_message=f"正在检测 {len(to_test)} 个节点")
+                set_state(last_check_message=f"正在检测 {len(to_test)} 个节点")
                 run_node_test_batches(to_test, len(to_test))
 
         final_nodes = read_json(NODES_FILE, [])
@@ -2707,7 +2889,6 @@ def run_node_inventory_job(*, force: bool, disconnect_active: bool, full_refresh
                 auto_refresh_cooldown_until=cooldown_until,
                 available_recheck_message=f"完整节点测试完成，共确认 {valid_nodes_count} 个可用节点",
                 active_openvpn_node_id=active_openvpn_node_id,
-                is_connecting=False,
             )
             log_to_json("INFO", "Main", message)
         else:
@@ -2718,16 +2899,13 @@ def run_node_inventory_job(*, force: bool, disconnect_active: bool, full_refresh
                 valid_nodes=valid_nodes_count,
                 routed_valid_nodes=routed_valid_nodes,
                 active_openvpn_node_id=active_openvpn_node_id,
-                is_connecting=False,
             )
         schedule_followup_tests(FOLLOWUP_TEST_BATCH_SIZE)
         return message
     finally:
         if heavy_task_acquired:
             heavy_task_lock.release()
-        with lock:
-            is_connecting = False
-            inventory_in_progress = False
+        set_inventory_in_progress(False)
         maintain_job_lock.release()
 
 def maintain_valid_nodes(force: bool = False) -> str:
@@ -6611,28 +6789,59 @@ function setProtocolToggleState(button, enabled) {
 }
 
 function getNodeSyncPaused() {
-  // 快速轮询期间由 1 秒轮询接管，不重复请求；不再因 is_connecting 暂停同步
-  return connectionTask !== null || Boolean(testingNodeIds?.size);
+  // 保留节点测试暂停逻辑。
+  // 不因 is_connecting 暂停，SSE 异常时仍可通过兜底对账恢复。
+  return document.hidden || Boolean(testingNodeIds?.size);
 }
 
 async function syncNodes(options = {}) {
   const { renderAfter = true, updateFilters = true } = options;
-  const response = await fetch("./api/nodes");
+
+  const requestId = ++nodeSyncRequestId;
+  const revisionAtStart = sseStateRevision;
+
+  const response = await fetch("./api/nodes", {
+    cache: "no-store",
+  });
+
+  if (!response.ok) {
+    throw new Error(`节点同步失败: HTTP ${response.status}`);
+  }
+
   const data = await response.json();
-  nodes = data.nodes || [];
-  state = data.state || {};
+
+  // 已有更新的完整同步请求发出，丢弃旧请求结果。
+  if (requestId !== nodeSyncRequestId) return data;
+
+  const previous = { ...state };
+  const nextState = data.state || {};
+
+  // 请求等待期间收到了 SSE，保留更新的实时字段。
+  if (sseStateRevision !== revisionAtStart && latestSseState) {
+    Object.assign(nextState, latestSseState);
+  }
+
+  nodes = Array.isArray(data.nodes) ? data.nodes : [];
+  state = nextState;
+
+  updateActiveNodeFlags();
   stableSortNodes();
+
   if (updateFilters) {
     updateIpTypeFilter();
     updateCountryFilter();
     updateHeaderRoutingControls();
   }
+
   if (renderAfter) {
     render();
   }
+
+  // 断线期间任务已完成时，完整同步也能正确结束前端任务。
+  handleConnectionStateChange(previous, state, false);
+
   return data;
 }
-
 function getListDisplayProtocols() {
   const selected = [];
   if ($("list_protocol_tcp")?.classList.contains("active")) selected.push("tcp");
@@ -6716,7 +6925,7 @@ function stableSortNodes() {
 
 function render(){
   const activeNodeId = state.active_openvpn_node_id;
-  const activeNode = nodes.find(n => n && (n.active || n.id === activeNodeId));
+  const activeNode = activeNodeId ? nodes.find(n => n && n.id === activeNodeId) : null;
   
   // 当前节点状态框优先跟随更及时的连接中状态，避免切换节点时仍显示旧节点已连接
   const activeCardContainer = $("active_node_card");
@@ -6802,9 +7011,9 @@ function render(){
   if ($("active")) $("active").textContent = activeNode ? 1 : 0; 
   
   const statusMessage = state.last_check_message || "";
-  const activeNodeInfo = activeNode ? `<span class="badge available" style="margin-left:8px; padding:2px 8px;">${esc(translateCountry(activeNode.country))} (${activeNode.id})</span>` : `<span class="badge unavailable" style="margin-left:8px; padding:2px 8px;">无</span>`;
+  const activeNodeInfo = activeNode ? `<span class="badge available" style="margin-left:8px; padding:2px 8px;">${esc(translateCountry(activeNode.country))} (${esc(activeNode.id)})</span>` : `<span class="badge unavailable" style="margin-left:8px; padding:2px 8px;">无</span>`;
   const localProxy = state.local_proxy || `http://127.0.0.1:${state.proxy_port || 7928}`;
-  if ($("status")) { $("status").innerHTML=`<span class="status-dot"></span>HTTP 代理本地接口：${localProxy} | 活动节点：${activeNodeInfo} | 状态：${statusMessage}`; }
+  if ($("status")) { $("status").innerHTML=`<span class="status-dot"></span>HTTP 代理本地接口：${esc(localProxy)} | 活动节点：${activeNodeInfo} | 状态：${esc(statusMessage)}`; }
   
   // Update proxy test status card based on background checks
   const pBadge = $("proxy_status_badge");
@@ -6897,7 +7106,7 @@ function render(){
         ? `<button class="connect-btn" disabled style="background: var(--success-gradient); color: white; cursor: default; opacity: 1;">已连接</button>`
         : isProtocolBlocked
           ? `<span title="${esc(blockedTitle)}" style="display:inline-block;"><button class="connect-btn" disabled style="opacity:0.3; cursor:not-allowed;">切换</button></span>`
-          : `<button class="connect-btn" ${(isUnavailable || state.is_connecting) ? 'disabled style="opacity:0.3; cursor:not-allowed;"' : ''} onclick="connectNode('${esc(n.id)}')">切换</button>`;
+          : `<button class="connect-btn" ${(isUnavailable || state.is_connecting || connectionTask) ? 'disabled style="opacity:0.3; cursor:not-allowed;"' : ''} onclick="connectNode('${esc(n.id)}')">切换</button>`;
       
       return `<tr ${rowClass}>
         <td class="col-status"><span class="badge ${badgeClass}">${badgeText}</span></td>
@@ -6976,192 +7185,290 @@ async function testNode(btn, id, event){
   }
 }
 
-let pollInterval = null;
+let eventSource = null;
 let connectionTask = null;
 let nodeSyncPromise = null;
+let nodeSyncPending = false;
+let nodeSyncRequestId = 0;
+let sseStateRevision = 0;
+let latestSseState = null;
+let sseReconnectTimer = null;
+let ssePageActive = true;
 
-const CONNECTION_POLL_INTERVAL = 1000;
-const CONNECTION_POLL_TIMEOUT = 180000;
 const CONNECTION_REQUEST_TIMEOUT = 15000;
-const CONNECTION_CONFIRM_TIMEOUT = 10000;
+const CONNECTION_RESULT_TIMEOUT = 180000;
+const NODE_SYNC_INTERVAL = 30000;
 
-// 空闲同步和连接轮询共用同一个同步请求，避免请求堆积。
-async function syncNodesOnce() {
-  if (!nodeSyncPromise) {
-    nodeSyncPromise = Promise.resolve()
-      .then(() => syncNodes())
-      .finally(() => {
-        nodeSyncPromise = null;
-      });
-  }
-  return nodeSyncPromise;
+const SSE_STATE_FIELDS = [
+  "is_connecting",
+  "inventory_in_progress",
+  "active_openvpn_node_id",
+  "active_node_latency",
+  "last_check_message",
+  "next_reconnect_at",
+  "reconnect_failures",
+];
+
+// 每轮连接只弹一次失败提示。
+let connectionCycleActive = false;
+let connectionFailureAlerted = false;
+let connectionResultPending = false;
+
+function isConnectionFailure(message) {
+  return /^(BUSY\s*[:：]|连接失败|节点连接失败|策略路由配置失败|启动连接任务失败)/i
+    .test(String(message || "").trim());
 }
 
-function stopConnectionPolling(task) {
-  if (connectionTask !== task) return;
+function alertConnectionFailureOnce(message) {
+  const text = String(message || "").trim();
+  if (!text || connectionFailureAlerted) return;
 
-  if (pollInterval !== null) {
-    clearInterval(pollInterval);
-    pollInterval = null;
-  }
+  connectionFailureAlerted = true;
+  alert(text);
+}
 
-  clearTimeout(task.timeoutTimer);
+function clearConnectionTask(task = connectionTask) {
+  if (!task || connectionTask !== task) return;
+
   clearTimeout(task.requestTimer);
-
-  if (task.controller) {
-    task.controller.abort();
-  }
-
+  clearTimeout(task.resultTimer);
   connectionTask = null;
 }
 
-async function finishConnectionPolling(task) {
-  if (connectionTask !== task || task.finishing) return;
-  task.finishing = true;
+function updateActiveNodeFlags() {
+  const activeId = state.active_openvpn_node_id;
 
-  // 再取一次最终状态，避免刚好读到后端 finally 已执行、
-  // 但后台异常处理尚未写入 last_check_message 的短暂窗口。
-  await new Promise(resolve => setTimeout(resolve, 400));
-
-  if (connectionTask !== task) return;
-
-  try {
-    await syncNodesOnce();
-  } catch (e) {
-    task.finishing = false;
-    return;
+  for (const node of nodes) {
+    if (!node) continue;
+    node.active = Boolean(activeId && node.id === activeId);
   }
-
-  if (connectionTask !== task) return;
-
-  if (state.is_connecting) {
-    task.finishing = false;
-    task.seenConnecting = true;
-    render();
-    return;
-  }
-
-  const message = String(state.last_check_message || "").trim();
-
-  stopConnectionPolling(task);
-  render();
-
-  // 成功状态由原有 render() 展示；明确失败时保留后端具体原因。
-  if (/^(BUSY:|连接失败|节点连接失败|策略路由配置失败|启动连接任务失败)/i.test(message)) {
-    alert(message);
-  }
-
-  // 不在此处自动调用 test_proxy，避免重复出口检测，
-  // 或覆盖刚写入的连接失败原因。
 }
 
-function startConnectionPolling(task = connectionTask) {
-  if (!task || connectionTask !== task) return;
-
-  if (pollInterval !== null) {
-    clearInterval(pollInterval);
-    pollInterval = null;
+// 普通请求合并；forceFresh 表示当前请求结束后还要补一次新请求。
+// 用于避免连接完成时复用连接之前已经发出的旧请求。
+function syncNodesOnce(forceFresh = false) {
+  if (nodeSyncPromise) {
+    if (forceFresh) nodeSyncPending = true;
+    return nodeSyncPromise;
   }
 
-  async function poll() {
-    if (connectionTask !== task || task.polling || task.finishing) return;
+  nodeSyncPromise = (async () => {
+    let result;
 
-    task.polling = true;
-
-    try {
-      // 记录本轮请求开始时的触发结果。
-      // 避免 POST 返回前发出的旧状态请求被误判为连接已经结束。
-      const requestStatus = task.requestStatus;
-      const sharedRequest = Boolean(nodeSyncPromise);
-
-      await syncNodesOnce();
-
-      if (connectionTask !== task) return;
-
-      render();
-
-      if (state.is_connecting) {
-        task.seenConnecting = true;
-        task.idleCount = 0;
-        return;
+    do {
+      nodeSyncPending = false;
+      try {
+        result = await syncNodes();
+      } catch (error) {
+        if (!nodeSyncPending) throw error;
       }
+    } while (nodeSyncPending);
 
-      // POST 仍在等待响应，不能根据旧的 false 判断连接结束。
-      if (requestStatus === "pending") return;
+    return result;
+  })().finally(() => {
+    nodeSyncPromise = null;
+  });
 
-      // 复用的请求可能早于 POST 响应发出，等下一轮新请求确认。
-      if (sharedRequest) return;
+  return nodeSyncPromise;
+}
 
-      // 必须连续两次获取到空闲状态，避免瞬时状态抖动。
-      task.idleCount++;
-      if (task.idleCount < 2) return;
+function refreshNodesAfterConnection() {
+  void syncNodesOnce(true).catch(error => {
+    console.warn("连接结束后刷新节点失败:", error);
+  });
+}
 
-      // 已经观察到连接中，或后端明确接收了任务。
-      // 即使连接很快完成、没采样到 true，也能正常结束。
-      if (task.seenConnecting || requestStatus === "accepted") {
-        await finishConnectionPolling(task);
-        return;
-      }
+function handleConnectionStateChange(previous, current, fromSse = false) {
+  const wasConnecting = Boolean(previous.is_connecting);
+  const connecting = Boolean(current.is_connecting);
+  const message = String(current.last_check_message || "").trim();
+  const task = connectionTask;
 
-      // 后端明确拒绝请求，包括参数错误或任务启动失败。
-      if (requestStatus === "rejected") {
-        stopConnectionPolling(task);
-        render();
-        alert("连接失败: " + (task.error || "连接任务未启动"));
-        return;
-      }
-
-      // 后端返回 busy：不重复提交，当前任务结束后刷新状态。
-      if (requestStatus === "busy") {
-        stopConnectionPolling(task);
-        render();
-        alert(task.error || "已有连接任务正在执行，请稍后重试");
-        return;
-      }
-
-      // 网络断开、浏览器超时、响应 JSON 损坏时，先观察真实状态。
-      if (requestStatus === "unknown") {
-        const message = String(state.last_check_message || "").trim();
-
-        // 状态文案已经变化，可能任务在两次轮询之间快速完成。
-        if (message && message !== task.initialMessage) {
-          await finishConnectionPolling(task);
-          return;
-        }
-
-        // 至少观察 10 秒，多次成功同步仍未发现任务才提示。
-        if (Date.now() - task.requestFinishedAt >= CONNECTION_CONFIRM_TIMEOUT) {
-          stopConnectionPolling(task);
-          render();
-          alert("未检测到连接任务启动，请检查当前节点状态后重试。");
-        }
-      }
-    } catch (e) {
-      // 单次状态同步失败不停止轮询，手机网络抖动后可自动恢复。
-      console.warn("连接状态同步失败，稍后重试:", e);
-    } finally {
-      task.polling = false;
+  if (connecting) {
+    if (!connectionCycleActive) {
+      connectionCycleActive = true;
+      connectionFailureAlerted = false;
+      connectionResultPending = false;
     }
+
+    if (task) task.seenConnecting = true;
+    return;
   }
 
-  // 独立超时器：即使某次 syncNodes() 一直不返回，也能结束快速轮询。
-  task.timeoutTimer = setTimeout(() => {
-    if (connectionTask !== task) return;
+  const ended = wasConnecting || connectionCycleActive ||
+    Boolean(task?.seenConnecting);
 
-    stopConnectionPolling(task);
-    render();
+  // 极快完成或断线重连时，可能只收到最终快照。
+  const activeChanged = current.active_openvpn_node_id !==
+    previous.active_openvpn_node_id;
+  const messageChanged = message !== String(
+    previous.last_check_message || ""
+  ).trim();
 
-    alert("连接状态确认超时，后台任务可能仍在执行，请查看当前连接状态。");
-  }, CONNECTION_POLL_TIMEOUT);
+  const taskCompleted = Boolean(task && (
+    (current.active_openvpn_node_id === task.id &&
+      (activeChanged || task.accepted)) ||
+    (message !== task.initialMessage && isConnectionFailure(message))
+  ));
 
-  pollInterval = setInterval(poll, CONNECTION_POLL_INTERVAL);
+  if (ended || taskCompleted) {
+    connectionCycleActive = false;
+    connectionResultPending = true;
 
-  // 点击后立即同步一次，不等待 POST 返回，也不等待第一个 1 秒周期。
-  void poll();
+    if (task) { clearConnectionTask(task); render(); }
+
+    if (isConnectionFailure(message)) {
+      alertConnectionFailureOnce(message);
+      connectionResultPending = false;
+    }
+
+    // SSE 末态先 render，再异步刷新完整节点及代理检测结果。
+    // 如果当前就是 syncNodes 返回的末态，则不再额外请求。
+    if (fromSse) refreshNodesAfterConnection();
+    return;
+  }
+
+  // 兼容旧后端先执行 finally、稍后才写失败文案的情况。
+  if (connectionResultPending && messageChanged) {
+    if (isConnectionFailure(message)) {
+      alertConnectionFailureOnce(message);
+    }
+    connectionResultPending = false;
+  }
 }
+
+function startStateEvents() {
+  if (!ssePageActive || eventSource) return;
+
+  if (!("EventSource" in window)) {
+    console.warn("当前浏览器不支持 SSE，使用 30 秒兜底同步");
+    return;
+  }
+
+  clearTimeout(sseReconnectTimer);
+  sseReconnectTimer = null;
+
+  // 使用相对路径，兼容 secret_path 和同源登录 Cookie。
+  const source = new EventSource("./api/events");
+  eventSource = source;
+
+  source.addEventListener("state", event => {
+    if (eventSource !== source) return;
+
+    let data;
+    try {
+      data = JSON.parse(event.data);
+    } catch (error) {
+      console.warn("SSE 状态解析失败:", error);
+      return;
+    }
+
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      return;
+    }
+
+    const previous = { ...state };
+    const patch = {};
+
+    for (const key of SSE_STATE_FIELDS) {
+      if (Object.prototype.hasOwnProperty.call(data, key)) {
+        patch[key] = data[key];
+      }
+    }
+
+    latestSseState = patch;
+    sseStateRevision++;
+
+    // 只合并推送字段，保留代理配置、筛选配置等完整 state 数据。
+    Object.assign(state, patch);
+
+    // 修正旧节点残留的 active=true，确保立即显示新节点。
+    const activeChanged = previous.active_openvpn_node_id !==
+      state.active_openvpn_node_id;
+
+    updateActiveNodeFlags();
+    if (activeChanged) stableSortNodes();
+
+    // 先更新界面，不等待 /api/nodes 请求。
+    render();
+    handleConnectionStateChange(previous, state, true);
+
+    // 其他页面或后台自动切换节点时，也及时获取完整节点信息。
+    if (activeChanged && !state.is_connecting &&
+        !previous.is_connecting && !connectionTask &&
+        !connectionResultPending) {
+      void syncNodesOnce().catch(error => {
+        console.warn("活动节点变更后同步失败:", error);
+      });
+    }
+  });
+
+  source.onopen = () => {
+    if (eventSource !== source) return;
+    console.debug("SSE 状态推送已连接");
+  };
+
+  source.onerror = () => {
+    if (eventSource !== source) return;
+
+    // CONNECTING：浏览器原生重连，不手动重复创建连接。
+    if (source.readyState === EventSource.CONNECTING) {
+      console.debug("SSE 连接中断，等待浏览器自动重连");
+      return;
+    }
+
+    // 503 等情况可能进入 CLOSED，而不是浏览器自动重连。
+    if (source.readyState === EventSource.CLOSED) {
+      source.close();
+      eventSource = null;
+
+      if (ssePageActive && !document.hidden) {
+        clearTimeout(sseReconnectTimer);
+        sseReconnectTimer = setTimeout(startStateEvents, 15000);
+      }
+    }
+  };
+}
+
+function stopStateEvents() {
+  clearTimeout(sseReconnectTimer);
+  sseReconnectTimer = null;
+
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
+}
+
+// 页面切回前台时主动补一次完整状态。
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden || !ssePageActive) return;
+
+  startStateEvents();
+  void syncNodesOnce(true).catch(error => {
+    console.warn("页面恢复后同步失败:", error);
+  });
+});
+
+// 页面关闭、跳转或进入浏览器 bfcache 时释放 SSE。
+window.addEventListener("pagehide", () => {
+  ssePageActive = false;
+  stopStateEvents();
+});
+
+// 支持浏览器后退缓存恢复。
+window.addEventListener("pageshow", event => {
+  if (!event.persisted) return;
+
+  ssePageActive = true;
+  startStateEvents();
+  void syncNodesOnce(true).catch(error => {
+    console.warn("页面恢复同步失败:", error);
+  });
+});
 
 async function connectNode(id) {
-  // 同一页面防重复点击；跨页面、跨设备由后端任务锁保护。
+  // 同一页面防重复提交，跨页面仍由后端任务锁处理。
   if (connectionTask || state?.is_connecting) return;
 
   const nodeId = String(id || "").trim();
@@ -7172,62 +7479,145 @@ async function connectNode(id) {
 
   const task = {
     id: nodeId,
-    requestStatus: "pending",
-    requestFinishedAt: 0,
-    initialMessage: String(state?.last_check_message || "").trim(),
+    accepted: false,
     seenConnecting: false,
-    idleCount: 0,
-    polling: false,
-    finishing: false,
-    error: "",
+    initialMessage: String(state?.last_check_message || "").trim(),
     controller: new AbortController(),
     requestTimer: null,
-    timeoutTimer: null,
+    resultTimer: null,
   };
 
   connectionTask = task;
+  connectionFailureAlerted = false;
+  connectionResultPending = false;
 
-  // 先启动轮询，再提交连接请求。
-  startConnectionPolling(task);
+  // 保证推送连接已经启动，不等待握手完成才提交任务。
+  startStateEvents();
+  render();
 
-  // 这里只限制触发请求的等待时间，不限制后台 OpenVPN 连接时间。
+  // 只限制 POST 请求，不限制后台 OpenVPN 实际连接时间。
   task.requestTimer = setTimeout(() => {
     task.controller.abort();
   }, CONNECTION_REQUEST_TIMEOUT);
 
+  // 一次性安全超时，不是轮询。
+  task.resultTimer = setTimeout(async () => {
+    if (connectionTask !== task) return;
+
+    try {
+      await syncNodesOnce(true);
+    } catch (error) {
+      console.warn("连接超时后的状态确认失败:", error);
+    }
+
+    if (connectionTask !== task) return;
+
+    clearConnectionTask(task);
+    render();
+
+    if (state.is_connecting) {
+      alert("后台连接任务仍在执行，请继续查看实时连接状态。");
+    } else {
+      alert("暂时无法确认连接结果，请检查当前节点状态。");
+    }
+  }, CONNECTION_RESULT_TIMEOUT);
+
   try {
-    const r = await fetch("./api/connect", {
+    const response = await fetch("./api/connect", {
       method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({id: nodeId}),
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: nodeId }),
       signal: task.controller.signal,
     });
 
-    const result = await r.json();
-
-    if (connectionTask !== task) return;
-
-    if (result.busy || result.status === "busy" || r.status === 409) {
-      task.requestStatus = "busy";
-      task.error = result.error || "已有连接任务正在执行";
-    } else if (r.ok && result.ok) {
-      // accepted 只代表任务已提交，不代表 OpenVPN 已成功连接。
-      task.requestStatus = "accepted";
-    } else if (result.ok === false) {
-      task.requestStatus = "rejected";
-      task.error = result.error || "连接任务启动失败";
-    } else {
-      task.requestStatus = "unknown";
+    let result;
+    try {
+      result = await response.json();
+    } catch (error) {
+      if (response.status === 409) {
+        result = { busy: true };
+      } else {
+        throw error;
+      }
     }
-  } catch (e) {
+
+    // SSE 可能比 POST 响应先返回最终结果。
     if (connectionTask !== task) return;
 
-    // fetch 失败不等于服务端没有执行，交给轮询确认。
-    task.requestStatus = "unknown";
-    console.warn("连接触发请求未获得有效响应，继续确认后台状态:", e);
+    if (response.status === 409 || result.busy || result.status === "busy") {
+      clearConnectionTask(task);
+      render();
+      alertConnectionFailureOnce(
+        result.error || "已有连接任务正在执行，请稍后重试"
+      );
+      return;
+    }
+
+    if (response.ok && result.ok) {
+      // accepted 仅表示后端接受任务，不代表连接成功。
+      task.accepted = true;
+
+      // 处理连接极快完成、最终推送先于 POST 到达的情况。
+      if (!state.is_connecting &&
+          state.active_openvpn_node_id === nodeId) {
+        clearConnectionTask(task);
+        render();
+        refreshNodesAfterConnection();
+      }
+
+      // 正常情况下到这里直接返回，完全由 SSE 负责后续状态。
+      return;
+    }
+
+    if (result.ok === false ||
+        (response.status >= 400 && response.status < 500)) {
+      clearConnectionTask(task);
+      render();
+      alertConnectionFailureOnce(
+        result.error || "连接任务启动失败"
+      );
+      return;
+    }
+
+    throw new Error("未获得有效的连接任务响应");
+
+  } catch (error) {
+    if (connectionTask !== task) return;
+
+    // 网络失败、POST 超时不代表后台没有执行。
+    console.warn("连接请求响应异常，等待推送并确认一次当前状态:", error);
+
+    try {
+      await syncNodesOnce(true);
+    } catch (syncError) {
+      console.warn("连接状态确认请求失败:", syncError);
+    }
+
+    if (connectionTask !== task) return;
+
+    if (state.is_connecting) {
+      task.seenConnecting = true;
+      return;
+    }
+
+    if (state.active_openvpn_node_id === nodeId) {
+      clearConnectionTask(task);
+      render();
+      return;
+    }
+
+    const message = String(state.last_check_message || "").trim();
+    if (message !== task.initialMessage && isConnectionFailure(message)) {
+      clearConnectionTask(task);
+      render();
+      alertConnectionFailureOnce(message);
+      return;
+    }
+
+    // 暂时没有证据证明任务失败，继续等待推送。
+    // 不重新 POST，不启动快速轮询，不立即弹失败提示。
   } finally {
     clearTimeout(task.requestTimer);
-    task.requestFinishedAt = Date.now();
   }
 }
 
@@ -7473,11 +7863,12 @@ async function saveHeaderRouting() {
   }
 }
 
-async function load(){
-  await syncNodes();
-
-  if (state.is_connecting) {
-    startConnectionPolling();
+async function load() {
+  try {
+    await syncNodesOnce();
+  } finally {
+    // 多次调用 load() 不会重复创建 EventSource。
+    startStateEvents();
   }
 }
 
@@ -8127,34 +8518,14 @@ async function logoutAdmin() {
 // 页面加载时自动初始化数据
 load();
 
-// 前台空闲时每 3 秒同步节点与连接状态。
-// 刷新页面、其他设备触发连接、快速轮询超时后，仍能同步连接进度。
-setInterval(async () => {
-  if (document.visibilityState !== "visible" || getNodeSyncPaused()) {
-    return;
-  }
+setInterval(() => {
+  if (getNodeSyncPaused()) return;
+  if (nodeSyncPromise) return;
 
-  try {
-    await syncNodesOnce();
-    render();
-  } catch (e) {
-    console.warn("自动同步节点状态失败:", e);
-  }
-}, 3000);
-
-// 手机切回浏览器前台时立即刷新，避免后台定时器被浏览器节流。
-document.addEventListener("visibilitychange", async () => {
-  if (document.visibilityState !== "visible") return;
-  if (testingNodeIds?.size) return;
-
-  try {
-    await syncNodesOnce();
-    render();
-  } catch (e) {
-    console.warn("恢复前台后同步状态失败:", e);
-  }
-});
-let gatewayPollInterval = null;
+  void syncNodesOnce().catch(error => {
+    console.warn("30 秒兜底状态同步失败:", error);
+  });
+}, NODE_SYNC_INTERVAL);let gatewayPollInterval = null;
 
 function openGatewayModal() {
   $("admin_dropdown").style.display = "none";
@@ -8689,7 +9060,6 @@ def background_proxy_checker() -> None:
                             _schedule_reconnect_retry("自动切换未成功")
                     else:
                         print(f"[代理守护线程] 固定 IP 模式下代理不可用，正在尝试重启连接同一节点: {active_openvpn_node_id}", flush=True)
-                        is_connecting = False
                         try:
                             connect_node(active_openvpn_node_id)
                         except Exception as e:
@@ -8807,6 +9177,80 @@ class Handler(BaseHTTPRequestHandler):
     def send_json(self, data: Any, status: HTTPStatus = HTTPStatus.OK) -> None:
         self.send_json_with_headers(data, status)
 
+    def handle_sse_events(self) -> None:
+        client_queue = _register_sse_client()
+
+        if client_queue is None:
+            self.send_json(
+                {"error": "SSE connections limit reached"},
+                HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+            return
+
+        try:
+            # 仅本次响应使用 HTTP/1.1，不改变其他 API 的协议行为。
+            # SSE 使用连接关闭定界，不设置 Content-Length。
+            self.protocol_version = "HTTP/1.1"
+            self.close_connection = True
+
+            # 防止慢客户端无限期阻塞该请求线程。
+            self.connection.settimeout(SSE_WRITE_TIMEOUT)
+
+            self.send_response(HTTPStatus.OK)
+            self.send_header(
+                "Content-Type",
+                "text/event-stream; charset=utf-8",
+            )
+            self.send_header("Cache-Control", "no-cache, no-transform")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            # 先注册再读取初始快照，避免订阅建立期间错过变化。
+            # 清理首次快照读取之前可能积压的旧状态。
+            while True:
+                try:
+                    client_queue.get_nowait()
+                except queue.Empty:
+                    break
+
+            initial_packet = _encode_sse_state(get_sse_state())
+
+            # EventSource 网络中断后，建议浏览器 3 秒后重连。
+            self.wfile.write(b"retry: 3000\n\n")
+            self.wfile.write(initial_packet)
+            self.wfile.flush()
+
+            last_packet = initial_packet
+
+            while True:
+                try:
+                    packet = client_queue.get(
+                        timeout=SSE_HEARTBEAT_SECONDS
+                    )
+                except queue.Empty:
+                    # SSE 注释心跳，浏览器不会触发 state 事件。
+                    self.wfile.write(b": heartbeat\n\n")
+                    self.wfile.flush()
+                    continue
+
+                if packet == last_packet:
+                    continue
+
+                self.wfile.write(packet)
+                self.wfile.flush()
+                last_packet = packet
+
+        except (BrokenPipeError, ConnectionResetError,
+                ConnectionAbortedError, TimeoutError, OSError):
+            # 页面关闭、刷新、手机切换网络等正常断开。
+            pass
+        except Exception:
+            log_to_json("ERROR", "SSE", "SSE 客户端连接异常")
+        finally:
+            _unregister_sse_client(client_queue)
+            self.close_connection = True
+
     def do_GET(self) -> None:
         effective_path = self.validate_path()
         if effective_path == "": return
@@ -8819,6 +9263,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
                 return
                 
+        if effective_path == "/api/events":
+            self.handle_sse_events()
+            return
         if effective_path in ("/", "/index.html"):
             self.send_bytes(INDEX_HTML.encode("utf-8"), "text/html; charset=utf-8")
         elif effective_path == "/api/nodes":
@@ -9504,6 +9951,7 @@ def main() -> None:
     else:
         print("[警告] 代理网关启动超时，继续执行脚本...", flush=True)
 
+    start_sse_broadcaster()
     threading.Thread(target=collector_loop, daemon=True).start()
     threading.Thread(target=background_proxy_checker, daemon=True).start()
     threading.Thread(target=connection_watchdog, daemon=True).start()
