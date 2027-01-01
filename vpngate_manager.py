@@ -2408,15 +2408,18 @@ def auto_switch_node(attempt: int = 0) -> str:
         log_to_json("WARNING", "VPN", f"自动切换失败: {exc}")
         return auto_switch_node(attempt + 1)
 
-def connect_node(node_id: str) -> str:
+def connect_node(node_id: str, *, _reserved: bool = False) -> str:
     global active_openvpn_process, active_openvpn_node_id, is_connecting, proxy_health_failures
     global connection_in_progress, active_openvpn_interface, reconnect_failures, next_reconnect_at, active_connection_generation
     acquired_heavy_lock = False
-    with lock:
-        if connection_in_progress:
-            return "BUSY: 已有连接任务正在执行"
-        connection_in_progress = True
-        is_connecting = True
+
+    # 普通调用自行抢占任务；HTTP 后台线程使用已经预占的任务。
+    if not _reserved:
+        with lock:
+            if connection_in_progress:
+                return "BUSY: 已有连接任务正在执行"
+            connection_in_progress = True
+            is_connecting = True
 
     try:
         heavy_task_lock.acquire()
@@ -2557,6 +2560,54 @@ def connect_node(node_id: str) -> str:
         with lock:
             is_connecting = False
             connection_in_progress = False
+
+def _connect_node_worker(node_id: str) -> None:
+    """后台执行连接任务，任务锁仍由 connect_node 的 finally 释放。"""
+    try:
+        result = connect_node(node_id, _reserved=True)
+
+        if isinstance(result, str) and result.startswith("BUSY:"):
+            set_state(last_check_message=result)
+            log_to_json("WARNING", "VPN", f"节点连接任务繁忙: {result}")
+
+    except Exception as exc:
+        message = f"连接失败: {str(exc) or type(exc).__name__}"
+        log_to_json("ERROR", "VPN", f"后台连接节点失败 {node_id}: {exc}")
+        set_state(last_check_message=message)
+
+
+def start_connect_task(node_id: str) -> bool:
+    """原子预占连接任务；返回 False 表示已有任务正在执行。"""
+    global connection_in_progress, is_connecting
+
+    with lock:
+        if connection_in_progress:
+            return False
+
+        connection_in_progress = True
+        is_connecting = True
+
+    try:
+        # 避免在持有 lock 时调用可能再次获取 lock 的 set_state。
+        set_state(last_check_message="正在准备连接")
+
+        worker = threading.Thread(
+            target=_connect_node_worker,
+            args=(node_id,),
+            name="vpngate-connect",
+            daemon=True,
+        )
+        worker.start()
+        return True
+
+    except Exception as exc:
+        # 线程尚未成功启动，connect_node 的 finally 不会执行，必须回滚。
+        with lock:
+            connection_in_progress = False
+            is_connecting = False
+
+        set_state(last_check_message=f"启动连接任务失败: {exc}")
+        raise
 
 def run_node_inventory_job(*, force: bool, disconnect_active: bool, full_refresh: bool) -> str:
     global is_connecting, inventory_in_progress
@@ -6560,7 +6611,8 @@ function setProtocolToggleState(button, enabled) {
 }
 
 function getNodeSyncPaused() {
-  return Boolean(state?.is_connecting) || Boolean(testingNodeIds?.size);
+  // 快速轮询期间由 1 秒轮询接管，不重复请求；不再因 is_connecting 暂停同步
+  return connectionTask !== null || Boolean(testingNodeIds?.size);
 }
 
 async function syncNodes(options = {}) {
@@ -6925,63 +6977,258 @@ async function testNode(btn, id, event){
 }
 
 let pollInterval = null;
+let connectionTask = null;
+let nodeSyncPromise = null;
 
-function startConnectionPolling() {
-  if (pollInterval) clearInterval(pollInterval);
-  pollInterval = setInterval(async () => {
-    try {
-      await syncNodes();
-      
-      if (!state.is_connecting) {
-        clearInterval(pollInterval);
-        pollInterval = null;
-        try {
-          await fetch("./api/test_proxy", { method: "POST" });
-        } catch(pe){}
-        load();
-      }
-    } catch(pe) {
-      clearInterval(pollInterval);
-      pollInterval = null;
-      load();
-    }
-  }, 300);
+const CONNECTION_POLL_INTERVAL = 1000;
+const CONNECTION_POLL_TIMEOUT = 180000;
+const CONNECTION_REQUEST_TIMEOUT = 15000;
+const CONNECTION_CONFIRM_TIMEOUT = 10000;
+
+// 空闲同步和连接轮询共用同一个同步请求，避免请求堆积。
+async function syncNodesOnce() {
+  if (!nodeSyncPromise) {
+    nodeSyncPromise = Promise.resolve()
+      .then(() => syncNodes())
+      .finally(() => {
+        nodeSyncPromise = null;
+      });
+  }
+  return nodeSyncPromise;
 }
 
-async function connectNode(id){
+function stopConnectionPolling(task) {
+  if (connectionTask !== task) return;
+
+  if (pollInterval !== null) {
+    clearInterval(pollInterval);
+    pollInterval = null;
+  }
+
+  clearTimeout(task.timeoutTimer);
+  clearTimeout(task.requestTimer);
+
+  if (task.controller) {
+    task.controller.abort();
+  }
+
+  connectionTask = null;
+}
+
+async function finishConnectionPolling(task) {
+  if (connectionTask !== task || task.finishing) return;
+  task.finishing = true;
+
+  // 再取一次最终状态，避免刚好读到后端 finally 已执行、
+  // 但后台异常处理尚未写入 last_check_message 的短暂窗口。
+  await new Promise(resolve => setTimeout(resolve, 400));
+
+  if (connectionTask !== task) return;
+
   try {
-    const r = await fetch("./api/connect",{
-      method:"POST",
-      headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({id})
-    });
-    const result = await r.json();
-    if (!result.ok) {
-      alert("连接失败: " + (result.error || "未知错误"));
-        if (pollInterval) {
-        clearInterval(pollInterval);
-        pollInterval = null;
-      }
-      await syncNodes();
-      render();
-      return;
-    }
-  } catch(e) {
-    alert("连接请求错误");
-    if (pollInterval) {
-      clearInterval(pollInterval);
-      pollInterval = null;
-    }
-    await syncNodes().catch(() => {});
+    await syncNodesOnce();
+  } catch (e) {
+    task.finishing = false;
+    return;
+  }
+
+  if (connectionTask !== task) return;
+
+  if (state.is_connecting) {
+    task.finishing = false;
+    task.seenConnecting = true;
     render();
     return;
   }
 
-  startConnectionPolling();
-  try {
-    await syncNodes();
-  } catch(e) {}
+  const message = String(state.last_check_message || "").trim();
+
+  stopConnectionPolling(task);
   render();
+
+  // 成功状态由原有 render() 展示；明确失败时保留后端具体原因。
+  if (/^(BUSY:|连接失败|节点连接失败|策略路由配置失败|启动连接任务失败)/i.test(message)) {
+    alert(message);
+  }
+
+  // 不在此处自动调用 test_proxy，避免重复出口检测，
+  // 或覆盖刚写入的连接失败原因。
+}
+
+function startConnectionPolling(task = connectionTask) {
+  if (!task || connectionTask !== task) return;
+
+  if (pollInterval !== null) {
+    clearInterval(pollInterval);
+    pollInterval = null;
+  }
+
+  async function poll() {
+    if (connectionTask !== task || task.polling || task.finishing) return;
+
+    task.polling = true;
+
+    try {
+      // 记录本轮请求开始时的触发结果。
+      // 避免 POST 返回前发出的旧状态请求被误判为连接已经结束。
+      const requestStatus = task.requestStatus;
+      const sharedRequest = Boolean(nodeSyncPromise);
+
+      await syncNodesOnce();
+
+      if (connectionTask !== task) return;
+
+      render();
+
+      if (state.is_connecting) {
+        task.seenConnecting = true;
+        task.idleCount = 0;
+        return;
+      }
+
+      // POST 仍在等待响应，不能根据旧的 false 判断连接结束。
+      if (requestStatus === "pending") return;
+
+      // 复用的请求可能早于 POST 响应发出，等下一轮新请求确认。
+      if (sharedRequest) return;
+
+      // 必须连续两次获取到空闲状态，避免瞬时状态抖动。
+      task.idleCount++;
+      if (task.idleCount < 2) return;
+
+      // 已经观察到连接中，或后端明确接收了任务。
+      // 即使连接很快完成、没采样到 true，也能正常结束。
+      if (task.seenConnecting || requestStatus === "accepted") {
+        await finishConnectionPolling(task);
+        return;
+      }
+
+      // 后端明确拒绝请求，包括参数错误或任务启动失败。
+      if (requestStatus === "rejected") {
+        stopConnectionPolling(task);
+        render();
+        alert("连接失败: " + (task.error || "连接任务未启动"));
+        return;
+      }
+
+      // 后端返回 busy：不重复提交，当前任务结束后刷新状态。
+      if (requestStatus === "busy") {
+        stopConnectionPolling(task);
+        render();
+        alert(task.error || "已有连接任务正在执行，请稍后重试");
+        return;
+      }
+
+      // 网络断开、浏览器超时、响应 JSON 损坏时，先观察真实状态。
+      if (requestStatus === "unknown") {
+        const message = String(state.last_check_message || "").trim();
+
+        // 状态文案已经变化，可能任务在两次轮询之间快速完成。
+        if (message && message !== task.initialMessage) {
+          await finishConnectionPolling(task);
+          return;
+        }
+
+        // 至少观察 10 秒，多次成功同步仍未发现任务才提示。
+        if (Date.now() - task.requestFinishedAt >= CONNECTION_CONFIRM_TIMEOUT) {
+          stopConnectionPolling(task);
+          render();
+          alert("未检测到连接任务启动，请检查当前节点状态后重试。");
+        }
+      }
+    } catch (e) {
+      // 单次状态同步失败不停止轮询，手机网络抖动后可自动恢复。
+      console.warn("连接状态同步失败，稍后重试:", e);
+    } finally {
+      task.polling = false;
+    }
+  }
+
+  // 独立超时器：即使某次 syncNodes() 一直不返回，也能结束快速轮询。
+  task.timeoutTimer = setTimeout(() => {
+    if (connectionTask !== task) return;
+
+    stopConnectionPolling(task);
+    render();
+
+    alert("连接状态确认超时，后台任务可能仍在执行，请查看当前连接状态。");
+  }, CONNECTION_POLL_TIMEOUT);
+
+  pollInterval = setInterval(poll, CONNECTION_POLL_INTERVAL);
+
+  // 点击后立即同步一次，不等待 POST 返回，也不等待第一个 1 秒周期。
+  void poll();
+}
+
+async function connectNode(id) {
+  // 同一页面防重复点击；跨页面、跨设备由后端任务锁保护。
+  if (connectionTask || state?.is_connecting) return;
+
+  const nodeId = String(id || "").trim();
+  if (!nodeId) {
+    alert("节点 id 不能为空");
+    return;
+  }
+
+  const task = {
+    id: nodeId,
+    requestStatus: "pending",
+    requestFinishedAt: 0,
+    initialMessage: String(state?.last_check_message || "").trim(),
+    seenConnecting: false,
+    idleCount: 0,
+    polling: false,
+    finishing: false,
+    error: "",
+    controller: new AbortController(),
+    requestTimer: null,
+    timeoutTimer: null,
+  };
+
+  connectionTask = task;
+
+  // 先启动轮询，再提交连接请求。
+  startConnectionPolling(task);
+
+  // 这里只限制触发请求的等待时间，不限制后台 OpenVPN 连接时间。
+  task.requestTimer = setTimeout(() => {
+    task.controller.abort();
+  }, CONNECTION_REQUEST_TIMEOUT);
+
+  try {
+    const r = await fetch("./api/connect", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({id: nodeId}),
+      signal: task.controller.signal,
+    });
+
+    const result = await r.json();
+
+    if (connectionTask !== task) return;
+
+    if (result.busy || result.status === "busy" || r.status === 409) {
+      task.requestStatus = "busy";
+      task.error = result.error || "已有连接任务正在执行";
+    } else if (r.ok && result.ok) {
+      // accepted 只代表任务已提交，不代表 OpenVPN 已成功连接。
+      task.requestStatus = "accepted";
+    } else if (result.ok === false) {
+      task.requestStatus = "rejected";
+      task.error = result.error || "连接任务启动失败";
+    } else {
+      task.requestStatus = "unknown";
+    }
+  } catch (e) {
+    if (connectionTask !== task) return;
+
+    // fetch 失败不等于服务端没有执行，交给轮询确认。
+    task.requestStatus = "unknown";
+    console.warn("连接触发请求未获得有效响应，继续确认后台状态:", e);
+  } finally {
+    clearTimeout(task.requestTimer);
+    task.requestFinishedAt = Date.now();
+  }
 }
 
 async function disconnectNode(){
@@ -7880,15 +8127,33 @@ async function logoutAdmin() {
 // 页面加载时自动初始化数据
 load();
 
-// 前台空闲时自动同步节点与状态，待检测完成后会自动刷新展示
+// 前台空闲时每 3 秒同步节点与连接状态。
+// 刷新页面、其他设备触发连接、快速轮询超时后，仍能同步连接进度。
 setInterval(async () => {
   if (document.visibilityState !== "visible" || getNodeSyncPaused()) {
     return;
   }
+
   try {
-    await syncNodes();
-  } catch (e) {}
+    await syncNodesOnce();
+    render();
+  } catch (e) {
+    console.warn("自动同步节点状态失败:", e);
+  }
 }, 3000);
+
+// 手机切回浏览器前台时立即刷新，避免后台定时器被浏览器节流。
+document.addEventListener("visibilitychange", async () => {
+  if (document.visibilityState !== "visible") return;
+  if (testingNodeIds?.size) return;
+
+  try {
+    await syncNodesOnce();
+    render();
+  } catch (e) {
+    console.warn("恢复前台后同步状态失败:", e);
+  }
+});
 let gatewayPollInterval = null;
 
 function openGatewayModal() {
@@ -9044,9 +9309,46 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 length = parse_int(self.headers.get("Content-Length"))
                 payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
-                self.send_json({"ok": True, "message": connect_node(str(payload.get("id") or ""))})
+
+                if not isinstance(payload, dict):
+                    raise ValueError("请求参数格式错误")
+
+                node_id = str(payload.get("id") or "").strip()
+                if not node_id:
+                    raise ValueError("节点 id 不能为空")
+
+            except (ValueError, TypeError, UnicodeDecodeError) as exc:
+                self.send_json({
+                    "ok": False,
+                    "error": str(exc),
+                }, HTTPStatus.BAD_REQUEST)
+                return
+
+            try:
+                started = start_connect_task(node_id)
             except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                self.send_json({
+                    "ok": False,
+                    "error": f"启动连接任务失败: {exc}",
+                }, HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+
+            if not started:
+                self.send_json({
+                    "ok": False,
+                    "busy": True,
+                    "status": "busy",
+                    "error": "已有连接任务正在执行，请稍候",
+                }, HTTPStatus.CONFLICT)
+                return
+
+            self.send_json({
+                "ok": True,
+                "busy": False,
+                "status": "accepted",
+                "message": "连接任务已提交",
+            }, HTTPStatus.ACCEPTED)
+            return
         elif effective_path == "/api/test_node":
             try:
                 length = parse_int(self.headers.get("Content-Length"))
